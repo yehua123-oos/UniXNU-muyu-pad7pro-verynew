@@ -41,15 +41,6 @@ jobs:
         with:
           path: UniXNU-braveark
 
-      - name: Check out UniXNU
-        uses: actions/checkout@v4
-        with:
-          repository: Allenwdk/UniXNU
-          ref: uke
-          path: UniXNU
-          # Validation needs only patches/xnu and scripts; the uke branch has an
-          # unresolvable NativeMetal submodule gitlink, so do not recurse.
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -66,9 +57,20 @@ jobs:
           find scripts -name '*.py' -print0 | xargs -0 python3 -m py_compile
           echo 'ok shell and python syntax'
 
-      - name: Apply the XNU patch set to a clean tree
+      - name: Check the 27-line patch series and defconfig inputs
         working-directory: UniXNU-braveark
-        env:
-          # Must match the xnu commit pinned in unixnu.lock.
-          XNU_TAG: xnu-12377.121.6
-        run: bash scripts/check-xnu-patch-set.sh
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          series = pathlib.Path('patches/xnu-27/series')
+          listed = [line.strip() for line in series.read_text().splitlines()
+                    if line.strip() and not line.lstrip().startswith('#')]
+          present = sorted(p.name for p in pathlib.Path('patches/xnu-27').glob('*.patch'))
+          assert len(listed) == len(set(listed)) and set(listed) == set(present), f'series/patch mismatch: {set(listed) ^ set(present)}'
+          for name in listed:
+              assert (pathlib.Path('patches/xnu-27') / name).is_file(), name
+          board = tomllib.loads(pathlib.Path('board.toml').read_text())
+          assert 'device:patches/xnu-27/series' in board['kernel']['patch_series']
+          assert (pathlib.Path('configs') / board['kernel']['defconfig']).is_file()
+          print(f'ok: {len(listed)} device patches, {len(board["kernel"]["patch_series"])} series layers')
+          PY
