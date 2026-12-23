@@ -68,4 +68,7 @@ jobs:
 
       - name: Apply the XNU patch set to a clean tree
         working-directory: UniXNU-braveark
+        env:
+          # Must match the xnu commit pinned in unixnu.lock.
+          XNU_TAG: xnu-12377.121.6
         run: bash scripts/check-xnu-patch-set.sh

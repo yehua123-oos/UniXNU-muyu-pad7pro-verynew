@@ -378,12 +378,13 @@ evidence = [
 id = "packaging"
 status = "implemented"
 components = ["XnuPrelink", "DarwinBoot"]
-paths = ["scripts/patch-vendor-boot.py", "logs/flash-ledger.tsv"]
+paths = ["scripts/patch-vendor-boot.py", "logs/flash-ledger.tsv", ".github/workflows/ci.yml", ".github/workflows/porting-record.yml"]
 inputs = ["Payload FAT volume with kernel.macho + ADT + trust cache + optional data seed; stock vendor_boot template; stock init_boot header (used only by the reader images, since removed — docs/ABANDONED-CHANNELS.md)."]
 configuration = ["Manual pipeline replaces uke's release/pack/verify: build kernel -> build payload -> patch-vendor-boot.py -> tools/muyu-flash-mode.sh; every flash/boot/restore is ledgered with sha256 (2651 rows)."]
 procedure = ["See docs/HANDOFF-2026-11-08.md §2 for the exact per-round commands and ledger rows."]
 findings = ["The ledger discipline is real and complete back to 2026-10; sha256 per image makes any round's bytes recoverable.",
   "No manifest verification step; the final u159 build was flashed while the pipeline reported loadable=false (see configuration area).",
+  "2026-12-23 publication: set XNU_TAG=xnu-12377.121.6 in ci.yml to match the xnu commit ac9718fb1af618d5ce8678d0dc6e8a58f252216f pinned in unixnu.lock, removed unnecessary recursive submodules from the uke checkout, and added the reusable UniXNU porting-record workflow.",
   "[abandoned 2026-11-08] log-reader-muyu.img (39 MB, self-made boot header) failed before any own code ran and the ABL fell back to recovery — measured 2026-11-08 14:59; the fix (init_boot-reader v4) reused the stock init_boot header verbatim, and then the whole channel was dropped without ever being flashed. Packing lesson kept: docs/ABANDONED-CHANNELS.md §3."]
 completion = ["Round-trip build->flash->ledger works and is auditable after the fact from artifacts alone."]
 limits = ["No hash verification of packed output; two pipelines (boot=UEFI fd, vendor_boot=payload) with the firmware one stale since 11-05."]
