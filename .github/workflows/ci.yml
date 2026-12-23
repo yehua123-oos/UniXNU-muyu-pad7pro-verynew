@@ -47,7 +47,8 @@ jobs:
           repository: Allenwdk/UniXNU
           ref: uke
           path: UniXNU
-          submodules: recursive
+          # Validation needs only patches/xnu and scripts; the uke branch has an
+          # unresolvable NativeMetal submodule gitlink, so do not recurse.
 
       - name: Set up Python
         uses: actions/setup-python@v5
