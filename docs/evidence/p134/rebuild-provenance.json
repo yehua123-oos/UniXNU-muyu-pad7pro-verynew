@@ -1,0 +1,42 @@
+{
+  "schema": "muyu-rebuild-provenance-1",
+  "note": "Sanitized provenance reconstructed from the p134 comparison.json and the exact device-tree commit. It is not a raw record-build-provenance.py output; local core/firmware checkout paths and device serials are intentionally omitted.",
+  "package": "package134",
+  "device_tree_commit": "8c174fba22ac176777201b8422ae64e2e9f97cc8",
+  "device_tree_commit_date": "2026-12-22 18:36:46 +0800",
+  "device_tree_commit_subject": "xnu: restore Uke SystemOS root identity and rooted-union Files/widget patches",
+  "public_main_commit": "a30ceb4",
+  "public_main_ahead_of_p134_commits": 29,
+  "board": {
+    "name": "muyu",
+    "soc": "SM8635",
+    "os_profile": "ipados-27.0.1-24A446",
+    "defconfig": "muyu-gpu_defconfig"
+  },
+  "resolved_sources": {
+    "xnu": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+    "sm7675": "032bcad2fd2023d5466c4ffc4a52f3883ba11bda"
+  },
+  "images": {
+    "cycle-ukeufs-wifi-ukedisp-firstboot.img": {
+      "bytes": 122597376,
+      "sha256": "99454b216bf3eb81b6db7c8ba3c650f881b90afba89f6f678097f3730691d601"
+    },
+    "cycle-ukeufs-wifi-ukedisp-noar.img": {
+      "bytes": 122597376,
+      "sha256": "53b94fb18a9da5ef0f2238d47614c380b0c7cb3ca3b4c1c7a1249eb09f82292c"
+    }
+  },
+  "kernel": {
+    "sha256": "46cd40275f4aeb0316982206a2740e60d5e8ff3a60683f2a0ffbe7dcc82024c3",
+    "sidecar_sha256": "161261a55cb5087448a6004fcde51a8d605600c031696fecbac2226917626670",
+    "adt_sha256": "21dcee6519afa2bc88b884d36da0c24496d072a0b76c66d6b9d2e71efbaaba91",
+    "trustcache_sha256": "378d196ef1e3b479485ff5d675855a7012157bae671191decd6c937f246b2313"
+  },
+  "excluded": [
+    "proprietary firmware binaries",
+    "iPadOS root image",
+    "owner trust cache binary",
+    "personal usernames, absolute host paths and device serials"
+  ]
+}

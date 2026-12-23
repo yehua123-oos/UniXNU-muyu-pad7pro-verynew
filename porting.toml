@@ -17,7 +17,7 @@ schema_version = 1
 name = "muyu"
 soc = "SM8635"
 os_profile = "ipados-27.0.1-24A446"
-summary = "Muyu, iPadOS 27.0.1 (24A446) line: the GPU Metal path reaches the desktop. With sheng-gpu-wc=0 (0 NativeAdreno recoveries), the owned AppleKeyStore (KeyStoreProbe + AppleKeyStoreState, offline-key-events=1, sheng-aks-sls=3) and Novatek touch, the 27 line enters the desktop (gm77/gm78); the standardized default menu (gm79-81) also drops the verbose console (-v/-bravearktextconsole), so the desktop has no on-screen log overlay. The strict per-porting/gpu checklist is still NOT met: sheng-gpu-selftest=1 fails (IOVA Busy, then panic in IOTrackingAdd); GPU area status remains implemented. The CPU-composed 17-line desktop is archived at tag line-ipados-17. See docs/GPU-SCANOUT-20261216.md and STATUS.md."
+summary = "Muyu, iPadOS 27.0.1 (24A446) main line: reaches SpringBoard with the Uke GPU/display stack, Novatek touch, native PAC diagnostics, Ath12kWifi and QcomIris/VideoToolbox hardware decode. The memory window is settled at 6 GiB (0x180000000); 7/8 GiB fail to reach the kernel. p149/p150 verified 5 VT sessions and 21 firmware frames with out == in and drop 0; continuous playback still stalls after one frame because no audio output device exists (AudioQueue error -66681, 0 audio devices). SHLOG lives in the tail 32 MiB of the unixnu partition. Package134 exact source is 8c174fba22ac176777201b8422ae64e2e9f97cc8, 29 commits behind public main; see docs/HANDOFF-2026-12-23.md, BUILD.md and docs/evidence/p134/. The 17-line desktop is archived at tag line-ipados-17."
 
 [[area]]
 id = "configuration"
@@ -378,19 +378,22 @@ evidence = [
 id = "packaging"
 status = "implemented"
 components = ["XnuPrelink", "DarwinBoot"]
-paths = ["scripts/patch-vendor-boot.py", "logs/flash-ledger.tsv", ".github/workflows/ci.yml", ".github/workflows/porting-record.yml"]
+paths = ["scripts/patch-vendor-boot.py", "logs/flash-ledger.tsv", ".github/workflows/ci.yml", ".github/workflows/porting-record.yml", "proprietary-files.txt", "docs/evidence/"]
 inputs = ["Payload FAT volume with kernel.macho + ADT + trust cache + optional data seed; stock vendor_boot template; stock init_boot header (used only by the reader images, since removed — docs/ABANDONED-CHANNELS.md)."]
 configuration = ["Manual pipeline replaces uke's release/pack/verify: build kernel -> build payload -> patch-vendor-boot.py -> tools/muyu-flash-mode.sh; every flash/boot/restore is ledgered with sha256 (2651 rows)."]
 procedure = ["See docs/HANDOFF-2026-11-08.md §2 for the exact per-round commands and ledger rows."]
 findings = ["The ledger discipline is real and complete back to 2026-10; sha256 per image makes any round's bytes recoverable.",
   "No manifest verification step; the final u159 build was flashed while the pipeline reported loadable=false (see configuration area).",
-  "2026-12-23 publication: replaced the legacy 17-line check-xnu-patch-set.sh step in ci.yml with a 27-line series/defconfig consistency check, and added the reusable UniXNU porting-record workflow; the legacy checker targets xnu-10063 while this board applies patches/xnu-27 over the arch/soc/os layers on xnu-12377.","[abandoned 2026-11-08] log-reader-muyu.img (39 MB, self-made boot header) failed before any own code ran and the ABL fell back to recovery — measured 2026-11-08 14:59; the fix (init_boot-reader v4) reused the stock init_boot header verbatim, and then the whole channel was dropped without ever being flashed. Packing lesson kept: docs/ABANDONED-CHANNELS.md §3."]
+  "2026-12-23 publication: replaced the legacy 17-line check-xnu-patch-set.sh step in ci.yml with a 27-line series/defconfig consistency check, and added the reusable UniXNU porting-record workflow; the legacy checker targets xnu-10063 while this board applies patches/xnu-27 over the arch/soc/os layers on xnu-12377.",
+  "2026-12-23 P0 completion: refreshed README.md, AGENTS.md and KERNEL-BUILD.md to the 27-line workflow, added BUILD.md, pinned the Iris VPU firmware muyu-video/vpu30_2v.mbn (sha256 ade31bd36e5079ac59ec62cc7310ed4603d5bb80a4161c758485bec0ae518ee8) in proprietary-files.txt to match board.toml [video.firmware], and added sanitized p134 build metadata under docs/evidence/p134/ with exact vs. later non-exact labels.",
+  "[abandoned 2026-11-08] log-reader-muyu.img (39 MB, self-made boot header) failed before any own code ran and the ABL fell back to recovery — measured 2026-11-08 14:59; the fix (init_boot-reader v4) reused the stock init_boot header verbatim, and then the whole channel was dropped without ever being flashed. Packing lesson kept: docs/ABANDONED-CHANNELS.md §3."]
 completion = ["Round-trip build->flash->ledger works and is auditable after the fact from artifacts alone."]
 limits = ["No hash verification of packed output; two pipelines (boot=UEFI fd, vendor_boot=payload) with the firmware one stale since 11-05."]
 next_action = ["Add a post-pack sha256 manifest (uke's release verify equivalent) and wire boot.img regeneration into the same flow."]
 evidence = [
   { kind = "host", reference = "docs/HANDOFF-2026-11-08.md", result = "restore rows at 2026-11-08T08:18:44-49Z with stock shas bf68c1be.../69f1e38c.../c40dcb96...; recorded ledger head 2651 rows [artefact: logs/flash-ledger.tsv]", command = "grep restore logs/flash-ledger.tsv", revision = "714179fd56cf909e3725e9c6681eb76fa253075b" },
   { kind = "host", reference = "docs/ABANDONED-CHANNELS.md", result = "14:59 ABL-recovery fallback measured for the self-made header; stock init_boot header adopted in v4 (reader since removed); recorded v4 2026-11-08 15:26; removed 2026-11-08 21:xx [§3]", command = "python3 build-initboot-reader.py --template fw/stock/init_boot.img ...", revision = "3ad15a9c23fbf73224f2ce1a827b22fa6c774028" },
+  { kind = "host", reference = "docs/evidence/p134/README.md", result = "p134 exact kernel.json (344 B, sha256 161261a55cb5087448a6004fcde51a8d605600c031696fecbac2226917626670), comparison-extract.json and rebuild-provenance.json for device-tree commit 8c174fba22ac176777201b8422ae64e2e9f97cc8; later 2026-12-23 kernel.map.json and gop-build-report.json explicitly marked non-exact", command = "shasum -a 256 docs/evidence/p134/kernel.json docs/evidence/p134/kernel.map.json docs/evidence/p134/gop-build-report.json", revision = "953fd1c1e83e9baeda91783dbd2cf9466b0587b2" },
 ]
 
 [[area]]

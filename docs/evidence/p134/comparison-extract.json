@@ -1,0 +1,32 @@
+{
+  "note": "Sanitized extract from the p134 cycle comparison.json. Fields unrelated to build provenance (CPU probe addresses, touch trace label) are omitted.",
+  "source": "package134 cycle comparison.json",
+  "status": "offline-pass",
+  "device_tested": false,
+  "boot_bytes": 122593280,
+  "boot_sha256": "34daa5e0cbb30fb07ef6854b5fbc3f609519c8a40ec26e9efbe1484cf205c480",
+  "uefi_kernel_sha256": "1e8b2df8ead7ddf28b410e36728b04070bc372aa46e9a01f7036f8869dfa79ef",
+  "baseline_boot_sha256": "1e3fcbd02b5fad5fa88208a2b18817e3b0319edd9553cbe8755591d8970836c9",
+  "linked_kernel_sha256": "ea607d75b07a2ede85d24a5ba3f729a1a9b6d55c053b2ac449134b35f5634b11",
+  "kernel_sha256": "46cd40275f4aeb0316982206a2740e60d5e8ff3a60683f2a0ffbe7dcc82024c3",
+  "payload_sha256": "fb27d4727665770c35895acc24aa41c4b867c9e6a66d9c127fb255889aa44a9a",
+  "firmware_sha256": "24aea6aef2970b641ec716522cebdc81500594cb53574b6c3587b2f061913084",
+  "menu_sha256": "e4c383be7c55de4107ce0d70c2267a98c041f8ff2aba17c38fcfb74975cea4a4",
+  "gpu_addon_sha256": "d7e7803f353be881bca64d9dace0c0cedb814a74d1199ccaff0eb3b12a7e09d7",
+  "owner_trust_sha256": "378d196ef1e3b479485ff5d675855a7012157bae671191decd6c937f246b2313",
+  "sidecars_sha256": {
+    "EFI/UniXNU/Payloads/kernel.macho.adt": "21dcee6519afa2bc88b884d36da0c24496d072a0b76c66d6b9d2e71efbaaba91",
+    "EFI/UniXNU/Payloads/kernel.macho.trustcache": "378d196ef1e3b479485ff5d675855a7012157bae671191decd6c937f246b2313",
+    "EFI/UniXNU/Payloads/kernel.macho.vroot": "e0787c6c86441714f090642594c97dee5b8bfb472278823bcde1cfa9a8a3b46b",
+    "EFI/UniXNU/Payloads/scratch-data.img": "88176027403c5c4f8a5f7bca8ddc81f38550e4908d656d756b2d739855375264"
+  },
+  "fat_layout": "rebuilt-fat-layout",
+  "adt_persistent_data": true,
+  "adt_gmu_memory": true,
+  "adt_text_fixups": true,
+  "adt_gpu_addon": true,
+  "adt_wifi_identity": true,
+  "adt_cpu_cluster_types": true,
+  "adt_display_properties": true,
+  "adt_outside_memory": true
+}
