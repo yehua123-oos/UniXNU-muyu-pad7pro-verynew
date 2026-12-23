@@ -1,0 +1,111 @@
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 768efa7..c1c2ba6 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1379,6 +1379,28 @@ sched_clutch_bucket_init(
+ 	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
+ }
+ 
++#if CONFIG_SCHED_EDGE
++/*
++ * No performance controller recommends clusters here, so a thread group starts with its fixed priority
++ * to default buckets on the first P cluster and its utility and background buckets on the boot cluster.
++ */
++static pset_id_t
++sched_edge_default_preferred_pset(sched_bucket_t bucket)
++{
++	if (bucket >= TH_BUCKET_SHARE_UT) {
++		return sched_boot_pset->pset_id;
++	}
++	/* The first pset of a cluster takes the cluster ID. */
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	for (unsigned int i = 0; i < topology->num_clusters; i++) {
++		if (topology->clusters[i].cluster_type == CLUSTER_TYPE_P) {
++			return (pset_id_t)topology->clusters[i].cluster_id;
++		}
++	}
++	return sched_boot_pset->pset_id;
++}
++#endif /* CONFIG_SCHED_EDGE */
++
+ /*
+  * sched_clutch_bucket_group_init()
+  *
+@@ -1401,7 +1423,11 @@ sched_clutch_bucket_group_init(
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++#if CONFIG_SCHED_EDGE
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_preferred_pset(bucket), relaxed);
++#else /* CONFIG_SCHED_EDGE */
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++#endif /* CONFIG_SCHED_EDGE */
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -1473,7 +1499,12 @@ sched_clutch_destroy(
+ static pset_id_t
+ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
+ {
+-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	pset_id_t pset_id = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	/* The P pset exists only once its first core registers; until then threads run on the boot pset. */
++	if (os_atomic_load(&pset_array[pset_id], acquire) == PROCESSOR_SET_NULL) {
++		return sched_boot_pset->pset_id;
++	}
++	return pset_id;
+ }
+ 
+ static pset_id_t
+@@ -6357,10 +6388,25 @@ sched_edge_cpu_init_completed(void)
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_P] = free_spill;
+ 	/* E -> E */
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
++	/*
++	 * No performance controller moves thread groups, so the two edges between the E and the P cluster stay as set here.
++	 *
++	 * P -> E is closed for every bucket. The A510 cores run at a fraction of the P cores' speed and nothing raises their clock
++	 * for a frame, so fixed priority, UI and user-initiated threads wait for (or preempt lower work on) a P core. An edge has
++	 * to be at least as open for a higher bucket as for a lower one (sched_edge_config_verify; the steal search stops at the
++	 * first closed bucket), so default threads stay on P as well. Utility and background threads prefer the E cluster
++	 * (sched_edge_default_preferred_pset), so a P run queue holds no thread of theirs that prefers P, and an idle E core takes
++	 * back the ones that prefer E through the foreign rebalance, which needs no open edge.
++	 *
++	 * E -> P lets a P core that goes idle take utility and background threads queued behind a full E cluster. Stealing is
++	 * open for every bucket; with the weight of a weighted spill a steal needs more runnable threads than E cores. Migration is
++	 * opened below for the fixed priority bucket alone: the steal search admits a cluster's threads only when that bucket may
++	 * migrate (scr_incoming_migration_allowed), and no thread group prefers E for it (sched_edge_default_preferred_pset).
++	 */
+ 	/* P -> E */
+-	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
++	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = no_spill;
+ 	/* E -> P */
+-	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = no_spill;
++	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = (sched_clutch_edge){.sce_migration_weight = weighted_spill.sce_migration_weight, .sce_migration_allowed = 0, .sce_steal_allowed = 1};
+ #if HAS_MCORE
+ 	/* M -> M */
+ 	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
+@@ -6444,6 +6490,11 @@ sched_edge_cpu_init_completed(void)
+ 				 * values when deciding to enforce performance islands for certain buckets.
+ 				 */
+ #endif /* CONFIG_SCHED_PERF_ISLANDS */
++				if ((src_pset->pset_type == PSET_AMP_E) && (dst_pset->pset_type == PSET_AMP_P) &&
++				    (bucket == PERMISSIVE_MIGRATION_BUCKET)) {
++					/* The steal gate of the E -> P edge, see above. */
++					edge_config.sce_migration_allowed = 1;
++				}
+ 				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
+ 				if (edge_config.sce_migration_allowed) {
+ 					src_pset->max_parallel_cores[bucket] += dst_pset->cpu_set_count;
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -17,6 +17,8 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++/* The ADT marks the A510 cores as an E cluster and the rest as a P cluster: AMP psets, scheduled by Edge. */
++#define __ARM_AMP__               1
+ 
+ /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN

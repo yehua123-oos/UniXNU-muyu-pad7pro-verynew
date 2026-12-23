@@ -1,0 +1,52 @@
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -1734,6 +1734,12 @@
+ boolean_t
+ arm_user_jop_disabled(void)
+ {
+-	return FALSE;
++	/*
++	 * Muyu: every EL0 thread runs with the architectural PAC keys off and
++	 * the userland binaries have not been consistently signed, so never
++	 * pre-sign shared cache or dyld pointers for userspace: pointer targets
++	 * stay clean and EL0 auth/sign instructions execute as NOPs.
++	 */
++	return TRUE;
+ }
+ #endif /* __has_feature(ptrauth_calls) */
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -2071,17 +2071,13 @@
+ 
+ #if HAS_NATIVE_PAC
+ 	/*
+-	 * An arm64 (non-arm64e) thread returns to EL0 with all PAC keys off: it
+-	 * signs nothing, and arm64e libraries authenticate its return addresses
+-	 * with IB (libunwind). Nothing from here to the eret signs or authenticates
+-	 * a pointer, and the EL0 vectors turn the keys back on.
++	 * Every thread returns to EL0 with all PAC keys off: userland signs and
++	 * authenticates nothing. Nothing from here to the eret signs or
++	 * authenticates a pointer, and the EL0 vectors turn the keys back on.
+ 	 */
+ 	mrs		x2, SPSR_EL1
+ 	tst		w2, PSR64_MODE_EL_MASK
+ 	b.ne	Lskip_user_jop_keys_off				// Returning to EL1
+-	mrs		x2, TPIDR_EL1
+-	ldr		w2, [x2, TH_ARM_MACHINE_FLAGS]
+-	tbz		w2, #ARM_MACHINE_THREAD_DISABLE_USER_JOP_SHIFT, Lskip_user_jop_keys_off
+ 	mrs		x2, SCTLR_EL1
+ 	MOV64	x3, SCTLR_PAC_KEYS_ENABLED
+ 	bic		x2, x2, x3
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -715,6 +715,7 @@
+ 	}
+ 
+ 	if (arm_user_jop_disabled()) {
++		ts64->flags = __DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH;
+ 		return KERN_SUCCESS;
+ 	}
+ 

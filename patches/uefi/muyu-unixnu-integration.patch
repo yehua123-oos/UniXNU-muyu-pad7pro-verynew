@@ -1,0 +1,303 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -7,7 +7,7 @@
+ _StackBase:
+   .quad FD_BASE         /* Text Offset */
+ 
+ _StackSize:
+-  .quad FD_SIZE         /* Image Size */
++  .quad _Payload - _Head + FD_SIZE /* Image Size */
+   .quad 0               /* Flags */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */
+diff --git a/Platforms/Xiaomi/muyuPkg/Include/DXE.inc b/Platforms/Xiaomi/muyuPkg/Include/DXE.inc
+--- a/Platforms/Xiaomi/muyuPkg/Include/DXE.inc
++++ b/Platforms/Xiaomi/muyuPkg/Include/DXE.inc
+@@ -35,6 +35,10 @@
+   INF Binaries/muyu/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
+ 
+   INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
++  # Publish the Android boot image FDT initrd before DiskIo/FAT scan it.
++  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++  # The XNU loader is part of the firmware volume, not the payload FAT volume.
++  INF DarwinBootPkg/Driver/DarwinBoot.inf
+   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+   INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+   INF FatPkg/EnhancedFatDxe/Fat.inf
+diff --git a/Platforms/Xiaomi/muyuPkg/Include/APRIORI.inc b/Platforms/Xiaomi/muyuPkg/Include/APRIORI.inc
+--- a/Platforms/Xiaomi/muyuPkg/Include/APRIORI.inc
++++ b/Platforms/Xiaomi/muyuPkg/Include/APRIORI.inc
+@@ -66,7 +66,9 @@ APRIORI DXE {
+   INF Binaries/muyu/QcomPkg/Drivers/SPSSDxe/SPSSDxe.inf
+   INF Binaries/muyu/QcomPkg/Drivers/GLinkDxe/GLinkDxe.inf
+ 
+   INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
++  INF muyuPkg/OneCryptoBin/OneCryptoBinDxe.inf
++  INF muyuPkg/OneCryptoLoaders/OneCryptoLoaderDxe.inf
+   INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
+   INF EmbeddedPkg/EmbeddedMonotonicCounter/EmbeddedMonotonicCounter.inf
+   INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+diff --git a/Platforms/Xiaomi/muyuPkg/muyu.dsc b/Platforms/Xiaomi/muyuPkg/muyu.dsc
+--- a/Platforms/Xiaomi/muyuPkg/muyu.dsc
++++ b/Platforms/Xiaomi/muyuPkg/muyu.dsc
+@@ -75,12 +75,40 @@
+   MemoryMapLib|muyuPkg/Library/MemoryMapLib/MemoryMapLib.inf
+ 
+   #
+   # QCOM Libraries
+   #
+   ConfigurationMapLib|muyuPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
++  #
++  # UniXNU / FDT handoff libraries
++  #
++  # Mu_Basecore AuthVariableLib requires a runtime-safe implementation.
++  CryptoIndicatorRegistrationLib|SecurityPkg/Library/CryptoIndicatorRegistrationLib/CryptoIndicatorRegistrationLibNull.inf
++  EcitEncodingLib|SecurityPkg/Library/EcitEncodingLib/EcitEncodingLib.inf
++  AuthenticodeLib|SecurityPkg/Library/BaseAuthenticodeLib/BaseAuthenticodeLib.inf
++  ImageSecureBootVerificationResultTableLib|SecurityPkg/Library/ImageSecureBootVerificationResultTableLib/ImageSecureBootVerificationResultTableLib.inf
++  FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
++  HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf
++  UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+ 
+ [Components]
+   #
+   # ACPI Tables
+   #
+   #muyu/AcpiTables.inf
++  UniXNUPkg/Application/UniXNU/UniXNU.inf
++  UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
++  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++  DarwinBootPkg/Driver/DarwinBoot.inf
++
++  # OneCrypto AARCH64 dual-copy provider for the secure-boot verifier.
++  muyuPkg/OneCryptoBin/OneCryptoBinDxe.inf
++  muyuPkg/OneCryptoLoaders/OneCryptoLoaderDxe.inf
++
++  # The platform override disables the generic entry and links the verifier
++  # against the OneCrypto protocol while runtime drivers stay static.
++  MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf {
++    <LibraryClasses>
++!if $(ENABLE_SECUREBOOT) == 1
++      NULL|SecurityPkg/Library/DxeImageVerificationLib/DxeImageVerificationLib.inf
++      BaseCryptLib|CryptoPkg/Library/BaseCryptLibOnOneCrypto/DxeCryptLib.inf
++!endif
++  }
+diff --git a/Platforms/Xiaomi/muyuPkg/muyu.fdf b/Platforms/Xiaomi/muyuPkg/muyu.fdf
+--- a/Platforms/Xiaomi/muyuPkg/muyu.fdf
++++ b/Platforms/Xiaomi/muyuPkg/muyu.fdf
+@@ -96,6 +100,14 @@ READ_LOCK_STATUS   = TRUE
+   #INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
+   #INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf
+   #INF RuleOverride = ACPITABLE muyu/AcpiTables.inf
++  # OneCrypto provider and protocol loader
++  INF muyuPkg/OneCryptoBin/OneCryptoBinDxe.inf
++  INF muyuPkg/OneCryptoLoaders/OneCryptoLoaderDxe.inf
++
++  # UniXNU boot menu and firmware boot-option registrar
++  INF UniXNUPkg/Application/UniXNU/UniXNU.inf
++  INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
++
+ 
+   # IORT DT
+   INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
+diff --git a/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptOpCapability.c b/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptOpCapability.c
+new file mode 100644
+--- /dev/null
++++ b/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptOpCapability.c
+@@ -0,0 +1,38 @@
++/** @file
++  Null crypto-operation capability reporting for the runtime crypto library.
++
++  Copyright (C) Microsoft Corporation
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Library/BaseCryptLib.h>
++
++/**
++  Reports that the runtime crypto instance implements no capability queries.
++
++  Outputs are cleared before input validation so callers never retain stale
++  capability data after a failed query. Runtime variable verification does
++  not use this optional ECIT reporting service.
++**/
++EFI_STATUS
++EFIAPI
++GetCryptoOpCapability (
++  IN  CONST EFI_GUID            *OpIdGuid,
++  OUT BASE_CRYPT_OP_CAPABILITY  **Capabilities,
++  OUT UINTN                     *CapabilityCount
++  )
++{
++  if (Capabilities != NULL) {
++    *Capabilities = NULL;
++  }
++
++  if (CapabilityCount != NULL) {
++    *CapabilityCount = 0;
++  }
++
++  if ((OpIdGuid == NULL) || (Capabilities == NULL) || (CapabilityCount == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  return EFI_NOT_FOUND;
++}
+diff --git a/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptSecurityCompat.c b/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptSecurityCompat.c
+new file mode 100644
+--- /dev/null
++++ b/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptSecurityCompat.c
+@@ -0,0 +1,141 @@
++/** @file
++  Runtime-safe cryptographic capability adapters for DXE runtime drivers.
++
++  Copyright (C) Microsoft Corporation
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include "InternalCryptLib.h"
++
++#include <openssl/evp.h>
++#include <openssl/objects.h>
++#include <openssl/pkcs7.h>
++#include <openssl/x509.h>
++
++/**
++  Determine whether a DER-encoded X.509 certificate contains a public key
++  usable for signature verification.
++
++  This is a key capability query, not certificate-chain or signature
++  validation. It uses OpenSSL's public-key parser and check path so malformed
++  keys are rejected before AuthVariableLib attempts PKCS#7 verification.
++
++  @param[in]  Cert      Pointer to the DER-encoded X.509 certificate.
++  @param[in]  CertSize  Size of Cert in bytes.
++
++  @retval TRUE   The certificate contains a supported public key.
++  @retval FALSE  The input is invalid or the public key is unsupported.
++**/
++BOOLEAN
++EFIAPI
++X509IsPublicKeySupported (
++  IN CONST UINT8  *Cert,
++  IN UINTN        CertSize
++  )
++{
++  BOOLEAN       Supported;
++  EVP_PKEY      *PublicKey;
++  EVP_PKEY_CTX  *KeyContext;
++  EVP_MD_CTX    *VerifyContext;
++  X509          *X509Cert;
++
++  if ((Cert == NULL) || (CertSize == 0)) {
++    return FALSE;
++  }
++
++  X509Cert = NULL;
++  if (!X509ConstructCertificate (Cert, CertSize, (UINT8 **)&X509Cert)) {
++    return FALSE;
++  }
++
++  PublicKey     = X509_get_pubkey (X509Cert);
++  KeyContext    = NULL;
++  VerifyContext = EVP_MD_CTX_new ();
++  Supported     = (BOOLEAN)(
++                             (PublicKey != NULL) && (VerifyContext != NULL) &&
++                             (EVP_DigestVerifyInit (VerifyContext, &KeyContext, NULL, NULL, PublicKey) == 1) &&
++                             (EVP_PKEY_public_check (KeyContext) == 1)
++                             );
++
++  EVP_MD_CTX_free (VerifyContext);
++  EVP_PKEY_free (PublicKey);
++  X509_free (X509Cert);
++  return Supported;
++}
++
++/**
++  Count the SignerInfo entries in a PKCS#7 SignedData object.
++
++  AuthVariableLib requires exactly one signer before it verifies a time-based
++  authenticated variable. RuntimeCryptLib already provides WrapPkcs7Data()
++  and the PKCS#7 parser, so this adapter does not replace verification with a
++  capability stub.
++
++  @param[in]  P7Data    PKCS#7/CMS message, wrapped or raw SignedData.
++  @param[in]  P7Length  Length of P7Data in bytes.
++
++  @retval >0  Number of SignerInfo entries.
++  @retval 0   Error or no SignerInfo found.
++**/
++UINTN
++EFIAPI
++CmsGetSignerInfoNum (
++  IN CONST UINT8  *P7Data,
++  IN UINTN        P7Length
++  )
++{
++  PKCS7                         *Pkcs7;
++  STACK_OF (PKCS7_SIGNER_INFO)  *SignerInfos;
++  UINT8                         *SignedData;
++  CONST UINT8                   *Temp;
++  UINTN                         SignedDataSize;
++  BOOLEAN                       Wrapped;
++  UINTN                         SignerInfoNum;
++  INT32                         SignerCount;
++
++  if ((P7Data == NULL) || (P7Length < 19) || (P7Length > (UINTN)(INT_MAX - 19))) {
++    return 0;
++  }
++
++  Pkcs7         = NULL;
++  SignerInfos   = NULL;
++  SignedData    = NULL;
++  SignerInfoNum = 0;
++
++  if (!WrapPkcs7Data (P7Data, P7Length, &Wrapped, &SignedData, &SignedDataSize)) {
++    return 0;
++  }
++
++  if (SignedDataSize > INT_MAX) {
++    goto Exit;
++  }
++
++  Temp  = SignedData;
++  Pkcs7 = d2i_PKCS7 (NULL, (CONST unsigned char **)&Temp, (int)SignedDataSize);
++  if (Pkcs7 == NULL) {
++    goto Exit;
++  }
++
++  if (!PKCS7_type_is_signed (Pkcs7)) {
++    goto Exit;
++  }
++
++  SignerInfos = PKCS7_get_signer_info (Pkcs7);
++  if (SignerInfos != NULL) {
++    SignerCount = sk_PKCS7_SIGNER_INFO_num (SignerInfos);
++    if (SignerCount > 0) {
++      SignerInfoNum = (UINTN)SignerCount;
++    }
++  }
++
++Exit:
++  if (Pkcs7 != NULL) {
++    PKCS7_free (Pkcs7);
++  }
++
++  if (!Wrapped) {
++    free (SignedData);
++  }
++
++  return SignerInfoNum;
++}
+diff --git a/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptLib.inf b/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptLib.inf
+--- a/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptLib.inf
++++ b/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptLib.inf
+@@ -37,5 +37,7 @@
+ [Sources]
+   InternalCryptLib.h
++  RuntimeCryptOpCapability.c
++  RuntimeCryptSecurityCompat.c
+   Hash/CryptMd5.c
+   Hash/CryptSha1.c
+   Hash/CryptSha256.c

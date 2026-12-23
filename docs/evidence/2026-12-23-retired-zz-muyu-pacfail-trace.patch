@@ -1,0 +1,67 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 0000000..0000000 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -2908,6 +2908,62 @@ handle_pac_fail(arm_saved_state_t *state, uint64_t esr)
+ 	}
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++	{
++		static unsigned int pacfail_logged;
++		if (pacfail_logged < 120) {
++			arm_saved_state64_t *ss = saved_state64(state);
++			uint64_t sctlr, apia, apda, apib, apdb;
++			__asm__ volatile("mrs %0, SCTLR_EL1" : "=r"(sctlr));
++			__asm__ volatile("mrs %0, APIAKeyLo_EL1" : "=r"(apia));
++			__asm__ volatile("mrs %0, APDAKeyLo_EL1" : "=r"(apda));
++			__asm__ volatile("mrs %0, APIBKeyLo_EL1" : "=r"(apib));
++			__asm__ volatile("mrs %0, APDBKeyLo_EL1" : "=r"(apdb));
++			pacfail_logged++;
++			printf("MUYU PACFAIL pid=%d cpu=%u flags=%x jop=%llu pc=%llx lr=%llx sp=%llx fp=%llx x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x8=%llx x16=%llx x17=%llx x19=%llx x20=%llx x21=%llx x22=%llx instr=%08x esr=%llx cpsr=%llx jophash=%llx sctlr=%llx keys=%llx,%llx,%llx,%llx\n",
++			    task_pid(current_task()), current_cpu_datap()->cpu_id,
++			    current_thread()->machine.arm_machine_flags, (unsigned long long)current_task()->jop_pid,
++			    (unsigned long long)ss->pc, (unsigned long long)ss->lr, (unsigned long long)ss->sp,
++			    (unsigned long long)ss->fp, (unsigned long long)ss->x[0], (unsigned long long)ss->x[1],
++			    (unsigned long long)ss->x[2], (unsigned long long)ss->x[3], (unsigned long long)ss->x[4],
++			    (unsigned long long)ss->x[5], (unsigned long long)ss->x[8], (unsigned long long)ss->x[16],
++			    (unsigned long long)ss->x[17], (unsigned long long)ss->x[19], (unsigned long long)ss->x[20],
++			    (unsigned long long)ss->x[21], (unsigned long long)ss->x[22],
++			    instr, (unsigned long long)esr, (unsigned long long)ss->cpsr, (unsigned long long)ss->jophash,
++			    (unsigned long long)sctlr,
++			    (unsigned long long)apia, (unsigned long long)apda, (unsigned long long)apib, (unsigned long long)apdb);
++			uint64_t slots[8];
++			int nslots = 0;
++			for (int si = 0; si < 8; si++) {
++				slots[si] = 0;
++				if (copyin((user_addr_t)(ss->sp - 0x40 + (uint64_t)si * 8), &slots[si], 8) != 0) {
++					break;
++				}
++				nslots = si + 1;
++			}
++			printf("MUYU PACSTACK pid=%d n=%d %llx %llx %llx %llx %llx %llx %llx %llx\n",
++			    task_pid(current_task()), nslots,
++			    (unsigned long long)slots[0], (unsigned long long)slots[1], (unsigned long long)slots[2],
++			    (unsigned long long)slots[3], (unsigned long long)slots[4], (unsigned long long)slots[5],
++			    (unsigned long long)slots[6], (unsigned long long)slots[7]);
++			uint64_t obj = ss->x[17] & 0x0000FFFFFFFFFFFFULL;
++			if (obj >= 0x100000000ULL) {
++				uint64_t mem[8];
++				int n = 0;
++				for (int mi = 0; mi < 8; mi++) {
++					mem[mi] = 0;
++					if (copyin((user_addr_t)(obj + (uint64_t)mi * 8), &mem[mi], 8) != 0) {
++						break;
++					}
++					n = mi + 1;
++				}
++				printf("MUYU PACMEM obj=%llx n=%d %llx %llx %llx %llx %llx %llx %llx %llx\n",
++				    (unsigned long long)obj, n,
++				    (unsigned long long)mem[0], (unsigned long long)mem[1], (unsigned long long)mem[2],
++				    (unsigned long long)mem[3], (unsigned long long)mem[4], (unsigned long long)mem[5],
++				    (unsigned long long)mem[6], (unsigned long long)mem[7]);
++			}
++		}
++	}
+ 
+ 	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
+ #define GENERIC_PAC_FAILURE_MSG_FMT "PAC failure from kernel with %s key"

@@ -1,0 +1,1004 @@
+diff --git a/bsd/conf/files.arm64 b/bsd/conf/files.arm64
+index a77bd10..e216e94 100644
+--- a/bsd/conf/files.arm64
++++ b/bsd/conf/files.arm64
+@@ -6,6 +6,7 @@ bsd/dev/arm/stubs.c		standard
+ bsd/dev/arm/systemcalls.c       standard
+ bsd/dev/arm64/sysctl.c          standard
+ bsd/dev/arm/unix_signal.c	standard
++bsd/dev/arm/muyu_debug.c	standard
+ 
+ bsd/dev/arm64/cpu_in_cksum.s	standard
+ bsd/dev/arm64/cpu_copy_in_cksum.s optional skywalk
+diff --git a/bsd/dev/arm/muyu_debug.c b/bsd/dev/arm/muyu_debug.c
+new file mode 100644
+index 0000000..c915165
+--- /dev/null
++++ b/bsd/dev/arm/muyu_debug.c
+@@ -0,0 +1,69 @@
++/*
++ * muyu: console mirror for the panel readout (u128; the USB debug port it was written for was
++ * removed 2026-11-08 - docs/ABANDONED-CHANNELS.md).
++ * Ported from ios-vermeer-lab/xnu/vermeer/vermeer_debug.c with the GUI sampler removed.
++ *
++ * Every console consumer (BSD printf via _cnputs, PE kprintf via serial_putc_crlf, and the
++ * deferred console ring's flush) appends here, in whatever context it happens to be.  The
++ * acquisition is an atomic compare-and-swap: if somebody already holds the mirror, the text is
++ * counted as dropped and thrown away.  Nothing in this file waits, allocates or writes storage,
++ * so it cannot contribute to the console deadlock it exists to observe.
++ */
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <machine/atomic.h>
++
++#include "muyu_log_ring.h"
++
++static struct ml_ring log_ring;
++static uint32_t _Atomic log_lock;
++static uint64_t _Atomic dropped;
++
++void muyu_debug_append(const char *data, int size);
++unsigned muyu_debug_copy(uint64_t *pos, char *out, unsigned max);
++uint64_t muyu_debug_total(void);
++uint64_t muyu_debug_dropped(void);
++
++void
++muyu_debug_append(const char *data, int size)
++{
++	if (size <= 0) {
++		return;
++	}
++	if (!os_atomic_cmpxchg(&log_lock, 0, 1, acquire)) {
++		os_atomic_add(&dropped, (uint64_t)size, relaxed);
++		return;
++	}
++	ml_append(&log_ring, data, (unsigned)size);
++	os_atomic_store(&log_lock, 0, release);
++}
++
++unsigned
++muyu_debug_copy(uint64_t *pos, char *out, unsigned max)
++{
++	if (!os_atomic_cmpxchg(&log_lock, 0, 1, acquire)) {
++		return 0;
++	}
++	unsigned n = ml_copy(&log_ring, pos, out, max);
++
++	os_atomic_store(&log_lock, 0, release);
++	return n;
++}
++
++uint64_t
++muyu_debug_total(void)
++{
++	if (!os_atomic_cmpxchg(&log_lock, 0, 1, acquire)) {
++		return 0;
++	}
++	uint64_t n = log_ring.total;
++
++	os_atomic_store(&log_lock, 0, release);
++	return n;
++}
++
++uint64_t
++muyu_debug_dropped(void)
++{
++	return os_atomic_load(&dropped, relaxed);
++}
+diff --git a/bsd/dev/arm/muyu_log_ring.h b/bsd/dev/arm/muyu_log_ring.h
+new file mode 100644
+index 0000000..70a86d6
+--- /dev/null
++++ b/bsd/dev/arm/muyu_log_ring.h
+@@ -0,0 +1,63 @@
++/*
++ * muyu: lock-free-ish console ring shared by the console paths and the panel readout.
++ * Ported from ios-vermeer-lab/xnu/vermeer/vermeer_log_ring.h (u128).
++ *
++ * The caller supplies a non-blocking acquisition; nothing here allocates, waits or touches
++ * storage.  One MiB of the tail is what the host eventually reads back.
++ */
++#ifndef MUYU_LOG_RING_H
++#define MUYU_LOG_RING_H
++
++#include <sys/types.h>
++
++#ifndef ML_RING_SIZE
++/*
++ * u128: 1 MiB (vermeer's size) does not fit this port's prelink layout - a static array that big
++ * pushes __DATA over its retained segment and emit_prelink refuses to emit the image.  128 KiB is
++ * ~1200 console lines, which is more than a panel photo ever gave us.
++ */
++#define ML_RING_SIZE (128u << 10)
++#endif
++
++struct ml_ring {
++	uint64_t total;
++	char bytes[ML_RING_SIZE];
++};
++
++static inline void
++ml_append(struct ml_ring *r, const char *s, unsigned n)
++{
++	uint64_t at = r->total;
++
++	r->total += n;
++	if (n > ML_RING_SIZE) {
++		unsigned skip = n - ML_RING_SIZE;
++		s += skip;
++		at += skip;
++		n = ML_RING_SIZE;
++	}
++	for (unsigned i = 0; i < n; i++) {
++		r->bytes[(at + i) % ML_RING_SIZE] = s[i];
++	}
++}
++
++static inline unsigned
++ml_copy(const struct ml_ring *r, uint64_t *pos, char *out, unsigned max)
++{
++	if (*pos > r->total) {
++		*pos = 0;
++	}
++	if (r->total - *pos > ML_RING_SIZE) {
++		*pos = r->total - ML_RING_SIZE;
++	}
++	uint64_t left = r->total - *pos;
++	unsigned n = left < max ? (unsigned)left : max;
++
++	for (unsigned i = 0; i < n; i++) {
++		out[i] = r->bytes[(*pos + i) % ML_RING_SIZE];
++	}
++	*pos += n;
++	return n;
++}
++
++#endif /* MUYU_LOG_RING_H */
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 648cb70..495b884 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1,3 +1,4 @@
++#include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -168,6 +169,41 @@ MACRO_BEGIN                                             \
+ 	lck_ticket_unlock(&vcputc_lock);                    \
+ MACRO_END
+ 
++/*
++ * u127: the console must not be able to kill the machine.
++ *
++ * vcputc_options() took vcputc_lock with lck_ticket_lock(), which disables preemption and spins
++ * until the holder releases.  If the holder never does - a thread killed mid-print, or an
++ * interrupt that re-entered the console while the interrupted thread held the lock - the spinner
++ * parks with preemption disabled and, on this port (sheng-smp=0), that is the only CPU: no
++ * timers, no heartbeat, no panic, and a screen frozen exactly where the last character landed.
++ * That is the u126 signature: launchd/earlyboot output right up to "cache sent to launchd
++ * successfully" and then nothing at all, not even the 15 s heartbeat.
++ *
++ * So take the lock on a budget.  When the budget runs out the character is dropped and counted
++ * instead of waiting forever; losing console text is always better than losing the machine.
++ */
++#define MUYU_VC_LOCK_SPINS 200000u
++unsigned int muyu_vc_lock_giveup;
++
++unsigned int
++muyu_vc_lock_giveups(void)
++{
++	return muyu_vc_lock_giveup;
++}
++
++static boolean_t
++muyu_vc_trylock(void)
++{
++	for (unsigned int i = 0; i < MUYU_VC_LOCK_SPINS; i++) {
++		if (lck_ticket_lock_try(&vcputc_lock, &vconsole_lck_grp)) {
++			return TRUE;
++		}
++	}
++	muyu_vc_lock_giveup++;
++	return FALSE;
++}
++
+ 
+ /*
+  # Attribute codes:
+@@ -1230,8 +1266,13 @@ gc_update_color(int color, boolean_t fore)
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
++	if (boot_progress_active()) { boot_progress_putc(c); return; }
+ 	if (gc_initialized && gc_enabled) {
+-		VCPUTC_LOCK_LOCK();
++		/* u127: bounded wait - see muyu_vc_trylock(). A wedged holder costs a character,
++		 * no longer the whole machine. */
++		if (!muyu_vc_trylock()) {
++			return;
++		}
+ 		if (gc_enabled) {
+ 			gc_hide_cursor(gc_x, gc_y);
+ 			gc_putchar(c);
+@@ -1250,6 +1291,505 @@ vcputc(char c)
+ 	vcputc_options(c, false);
+ }
+ 
++/*
++ * u125: a liveness readout that does not go through the console at all.
++ *
++ * Every heartbeat tick paints one more white block along the bottom edge of the
++ * framebuffer, straight into vinfo.v_baseaddr.  It takes no console lock, it
++ * ignores disableConsoleOutput/console_suspended, and it never writes text.  So
++ * if the block bar keeps growing the kernel is alive and only the console is
++ * stuck; if it stops the CPU itself is gone.
++ *
++ * u127: the bottom-edge copy never showed up in the u125/u126 photos, and the
++ * two explanations (heartbeat dead / v_height larger than the visible panel)
++ * call for different fixes.  So draw a second copy down the right edge as well,
++ * starting at half the nominal height: whichever one lands on the panel settles
++ * the question.  Both are painted before anything is printed, and neither can
++ * block.
++ *
++ * Only the 32bpp layout is handled (which is what this panel has); anything else
++ * is a no-op.
++ */
++static void
++muyu_vc_block(unsigned long base, unsigned int x0, unsigned int y0,
++    unsigned int w, unsigned int h)
++{
++	if (x0 >= vinfo.v_width || y0 >= vinfo.v_height) {
++		return;
++	}
++	for (unsigned int y = y0; y < y0 + h && y < vinfo.v_height; y++) {
++		uint32_t *row = (uint32_t *)(base + (unsigned long)y * vinfo.v_rowbytes);
++		for (unsigned int x = x0; x < x0 + w && x < vinfo.v_width; x++) {
++			row[x] = 0x00ffffffu;
++		}
++	}
++}
++
++/*
++ * u143: a number that cannot be scrolled away.
++ *
++ * The (since removed) USB driver published its state as a log line, but once the boot reaches launchd
++ * that line is pushed off the panel within seconds - four photo rounds in a row captured the
++ * tail of userspace and never the one number we needed.  So the same state is painted directly
++ * into the framebuffer as two two-digit values, "stage . last", with 3x5 dot-matrix glyphs.
++ *
++ * Text output is told to skip this rectangle (see muyu_vc_char_protected), and every scroll
++ * repaints it, so the readout survives both scrolling and a console spewing at full speed.
++ * The framebuffer is the only channel that has never lied on this port.
++ */
++static const unsigned char muyu_vc_glyph[10][5] = {
++	{ 0x7, 0x5, 0x5, 0x5, 0x7 },    /* 0 */
++	{ 0x2, 0x6, 0x2, 0x2, 0x7 },    /* 1 */
++	{ 0x7, 0x1, 0x7, 0x4, 0x7 },    /* 2 */
++	{ 0x7, 0x1, 0x7, 0x1, 0x7 },    /* 3 */
++	{ 0x5, 0x5, 0x7, 0x1, 0x1 },    /* 4 */
++	{ 0x7, 0x4, 0x7, 0x1, 0x7 },    /* 5 */
++	{ 0x7, 0x4, 0x7, 0x5, 0x7 },    /* 6 */
++	{ 0x7, 0x1, 0x1, 0x1, 0x1 },    /* 7 */
++	{ 0x7, 0x5, 0x7, 0x5, 0x7 },    /* 8 */
++	{ 0x7, 0x5, 0x7, 0x1, 0x7 },    /* 9 */
++};
++
++/* u148: set once the log dump owns the panel; from then on no console output and no scroll
++ * is allowed to touch the framebuffer. */
++static int muyu_vc_frozen;
++static unsigned int muyu_vc_st_x0, muyu_vc_st_y0;
++static unsigned int muyu_vc_st_x1, muyu_vc_st_y1;
++
++static void
++muyu_vc_glyph_paint(unsigned long base, unsigned int x0, unsigned int y0,
++    unsigned int px, unsigned int d)
++{
++	if (d > 9) {
++		d = 9;
++	}
++	for (unsigned int r = 0; r < 5; r++) {
++		for (unsigned int c = 0; c < 3; c++) {
++			if (muyu_vc_glyph[d][r] & (4u >> c)) {
++				muyu_vc_block(base, x0 + c * px, y0 + r * px,
++				    px - 2, px - 2);
++			}
++		}
++	}
++}
++
++static void
++muyu_vc_status_paint(void)
++{
++	extern int muyu_usb_stage_value(void) __attribute__((weak));
++	extern int muyu_usb_last_id(void) __attribute__((weak));
++	extern int muyu_usb_ring_code(void) __attribute__((weak));
++	unsigned long base = vinfo.v_baseaddr;
++	unsigned int px, gw, gap, x, y, cx, d[6];
++	int st, lid, rc;
++
++	if (muyu_vc_frozen) {
++		return;
++	}
++	if (base == 0 || vinfo.v_rowbytes == 0 || vinfo.v_depth != 32 ||
++	    vinfo.v_width < 320 || vinfo.v_height < 200) {
++		return;
++	}
++	if (muyu_usb_stage_value == 0 || muyu_usb_last_id == 0) {
++		return;
++	}
++	st = muyu_usb_stage_value();
++	lid = muyu_usb_last_id();
++	/* u146: a third pair.  "ring address rejected" was the one reading that sent two rounds
++	 * chasing low memory, and it was taken on a core whose soft reset had never been waited
++	 * out.  This pair makes the ring verdict a number on the panel instead of a sentence in a
++	 * log line that scrolls away: rc = HI_word_kept * 2 + (reset finished). */
++	rc = muyu_usb_ring_code ? muyu_usb_ring_code() : 0;
++
++	px = vinfo.v_width / 140;
++	if (px < 6) {
++		px = 6;
++	}
++	if (px > 20) {
++		px = 20;
++	}
++	gw = 3 * px;
++	gap = px + 2;
++
++	x = vinfo.v_width - (6 * gw + 11 * gap) - 24;
++	y = vinfo.v_height - 5 * px - 56;
++
++	muyu_vc_st_x0 = x - 6;
++	muyu_vc_st_y0 = y - 6;
++	muyu_vc_st_x1 = vinfo.v_width - 6;
++	muyu_vc_st_y1 = y + 5 * px + 6;
++
++	/* negative or out-of-range shows as 88, which no real stage ever reaches */
++	d[0] = (st < 0 || st > 99) ? 8u : (unsigned int)st / 10u;
++	d[1] = (st < 0 || st > 99) ? 8u : (unsigned int)st % 10u;
++	d[2] = (lid < 0 || lid > 99) ? 8u : (unsigned int)lid / 10u;
++	d[3] = (lid < 0 || lid > 99) ? 8u : (unsigned int)lid % 10u;
++	d[4] = (rc < 0 || rc > 99) ? 8u : (unsigned int)rc / 10u;
++	d[5] = (rc < 0 || rc > 99) ? 8u : (unsigned int)rc % 10u;
++
++	cx = x;
++	for (int i = 0; i < 6; i++) {
++		if (i == 2 || i == 4) {
++			/* separator: keeps "13 05 17" from reading as one long number */
++			muyu_vc_block(base, cx, y + 2 * px, gap - 2, gap - 2);
++			cx += gap + gap;
++		}
++		muyu_vc_glyph_paint(base, cx, y, px, d[i]);
++		cx += gw + gap;
++	}
++}
++
++/*
++ * u146: the heartbeat repaints this every 15 s, which is useless if the boot stops before the
++ * first tick - and u144/u145 both stopped inside the driver.  The driver calls this once when it
++ * is done, so the numbers are on the panel whatever happens next.
++ */
++void
++muyu_vc_status_repaint(void)
++{
++	muyu_vc_status_paint();
++}
++
++/*
++ * u148: a full-panel log dump.
++ *
++ * The panel has been the only trustworthy channel on this port, and its limit is not the
++ * framebuffer - it is the console's 28 lines of 8x16 cells.  The kernel already keeps the last
++ * 128 KiB of *everything* (BSD printf, PE kprintf, and userspace output that reaches the
++ * console) in muyu_debug's ring, so the missing piece was only a way to show more of it at once.
++ *
++ * The cells here are 8x8: each glyph row is two rows of the built-in 8x16 face OR-ed together,
++ * which keeps the shapes recognisable and doubles the line count.  At this port's console
++ * geometry that is about 100 columns by 56 rows - twice the console, on one photo.
++ *
++ * Once drawn, the panel is frozen: vc_paint_char, both scroll directions, the heartbeat bar and
++ * the status digits all bail out, so nothing scrolls the dump away or overdraws it.
++ */
++static char muyu_vc_dump[8192];
++
++static void
++muyu_vc_dump_glyph(unsigned long base, unsigned int x, unsigned int y, unsigned char ch)
++{
++	const unsigned char *g = iso_font + (ch * ISO_CHAR_HEIGHT);
++
++	if (x + 8 > vinfo.v_width || y + 8 > vinfo.v_height) {
++		return;
++	}
++	for (unsigned int r = 0; r < 8; r++) {
++		unsigned int bits = (unsigned int)g[2 * r] | (unsigned int)g[2 * r + 1];
++		uint32_t *row = (uint32_t *)(base + (y + r) * vinfo.v_rowbytes) + x;
++
++		if (bits == 0) {
++			continue;
++		}
++		for (unsigned int c = 0; c < 8; c++) {
++			if (bits & (0x80u >> c)) {
++				row[c] = 0x00ffffffu;
++			}
++		}
++	}
++}
++
++int
++muyu_vc_logdump(void)
++{
++	extern unsigned muyu_debug_copy(uint64_t *, char *, unsigned) __attribute__((weak));
++	extern uint64_t muyu_debug_total(void) __attribute__((weak));
++	unsigned long base = vinfo.v_baseaddr;
++	unsigned int cols, rows, want, n, i, cx, cy, y;
++	uint64_t total, start;
++
++	if (base == 0 || vinfo.v_depth != 32 || vinfo.v_rowbytes == 0 ||
++	    vinfo.v_width < 256 || vinfo.v_height < 64) {
++		return 0;
++	}
++	if (muyu_debug_copy == 0 || muyu_debug_total == 0) {
++		return 0;
++	}
++	cols = vinfo.v_width / 8;
++	rows = vinfo.v_height / 8;
++	while (rows > 8 && (uint64_t)cols * rows > sizeof(muyu_vc_dump)) {
++		rows--;
++	}
++	if (cols < 32 || rows < 8) {
++		return 0;
++	}
++	want = cols * rows;
++	total = muyu_debug_total();
++	start = (total > want) ? (total - want) : 0;
++	n = muyu_debug_copy(&start, muyu_vc_dump, want);
++	if (n == 0) {
++		/* The mirror is held by whoever is printing right now; try again next tick rather than
++		 * blanking the panel and freezing an empty screen. */
++		return 0;
++	}
++	for (y = 0; y < vinfo.v_height; y++) {
++		memset((void *)(base + y * vinfo.v_rowbytes), 0, vinfo.v_rowbytes);
++	}
++	cx = 0;
++	cy = 0;
++	for (i = 0; i < n; i++) {
++		unsigned char ch = (unsigned char)muyu_vc_dump[i];
++
++		if (ch == '\r') {
++			continue;
++		}
++		if (ch == '\n') {
++			cx = 0;
++			if (++cy >= rows) {
++				break;
++			}
++			continue;
++		}
++		if (ch < 32 || ch > 126) {
++			ch = '.';
++		}
++		if (cx >= cols) {
++			cx = 0;
++			if (++cy >= rows) {
++				break;
++			}
++		}
++		muyu_vc_dump_glyph(base, cx * 8, cy * 8, ch);
++		cx++;
++	}
++	muyu_vc_frozen = 1;
++	return (int)n;
++}
++
++/*
++ * u156: paint a caller-supplied text buffer, same 8x8 cell dump as muyu_vc_logdump().
++ *
++ * Why this exists: the panel is the only channel that has never failed on this port, but until now
++ * it could only show this kernel's own console mirror.  The Linux reader writes its kernel log to
++ * pstore, which lives at a fixed physical address (ramoops at 0xa7000000, console zone 2 MiB), so
++ * reading that window and painting it here turns the panel into a reader for the *other* kernel's
++ * log - no USB, no storage and no working driver required on the Linux side.
++ *
++ * The tail is painted, not the head: a kernel log is only interesting where it stops.
++ */
++int
++muyu_vc_textdump(const char *buf, unsigned len)
++{
++	unsigned long base = vinfo.v_baseaddr;
++	unsigned int cols, rows, want, n, i, cx, cy, y;
++
++	if (base == 0 || vinfo.v_depth != 32 || vinfo.v_rowbytes == 0 ||
++	    vinfo.v_width < 256 || vinfo.v_height < 64) {
++		return 0;
++	}
++	cols = vinfo.v_width / 8;
++	rows = vinfo.v_height / 8;
++	while (rows > 8 && (uint64_t)cols * rows > sizeof(muyu_vc_dump)) {
++		rows--;
++	}
++	if (cols < 32 || rows < 8 || len == 0) {
++		return 0;
++	}
++	want = cols * rows;
++	if (len > want) {
++		buf += len - want;
++		len = want;
++	}
++	n = len;
++	for (y = 0; y < vinfo.v_height; y++) {
++		memset((void *)(base + y * vinfo.v_rowbytes), 0, vinfo.v_rowbytes);
++	}
++	cx = 0;
++	cy = 0;
++	for (i = 0; i < n; i++) {
++		unsigned char ch = (unsigned char)buf[i];
++
++		if (ch == '\r') {
++			continue;
++		}
++		if (ch == '\n') {
++			cx = 0;
++			if (++cy >= rows) {
++				break;
++			}
++			continue;
++		}
++		if (ch < 32 || ch > 126) {
++			ch = '.';
++		}
++		if (cx >= cols) {
++			cx = 0;
++			if (++cy >= rows) {
++				break;
++			}
++		}
++		muyu_vc_dump_glyph(base, cx * 8, cy * 8, ch);
++		cx++;
++	}
++	muyu_vc_frozen = 1;
++	return (int)n;
++}
++
++/*
++ * u159: the same diagnosis as u157's page, but large enough that a phone photograph is enough.
++ *
++ * u157 packed these values into the 8x8 textdump grid, which is tuned for context - 56 lines on
++ * one panel - and therefore minimises legibility.  That is the wrong trade for a channel whose
++ * only reader is a camera: fifty-six unreadable lines are worth less than three readable numbers.
++ * The next step depends on four values, so they get the whole screen.
++ *
++ *   row 1   magic, eight hex digits    46554e4b = 'FUNK', so a real panic header survived
++ *   row 2   src | log KiB | ss KiB     src 1 = the pram node is live, 0 = fell back to kernel RAM
++ *   row 3   kept KiB | build 159       the build number keeps an old photo from being mistaken
++ *
++ * Each glyph is a 3x5 bitmap of solid blocks.  At 3200 px wide a cell is 57 px and a digit is
++ * 171x285, which survives a hand-held shot from half a metre away.
++ */
++static const unsigned char muyu_big_font[16][5] = {
++	{ 7, 5, 5, 5, 7 }, { 2, 6, 2, 2, 7 }, { 7, 1, 7, 4, 7 }, { 7, 1, 7, 1, 7 },
++	{ 5, 5, 7, 1, 1 }, { 7, 4, 7, 1, 7 }, { 7, 4, 7, 5, 7 }, { 7, 1, 1, 1, 1 },
++	{ 7, 5, 7, 5, 7 }, { 7, 5, 7, 1, 7 }, { 7, 5, 7, 5, 5 }, { 6, 5, 6, 5, 6 },
++	{ 7, 4, 4, 4, 7 }, { 6, 5, 5, 5, 6 }, { 7, 4, 7, 4, 7 }, { 7, 4, 7, 4, 4 },
++};
++
++static void
++muyu_vc_bigchar(unsigned long base, unsigned int x, unsigned int y,
++    unsigned int cell, unsigned int v)
++{
++	const unsigned char *g = muyu_big_font[v & 0xf];
++	/* one cell of gap between dots, or the five rows merge into a bar once photographed */
++	unsigned int dot = cell - (cell >> 3);
++
++	for (unsigned int r = 0; r < 5; r++) {
++		for (unsigned int c = 0; c < 3; c++) {
++			if (g[r] & (4u >> c)) {
++				muyu_vc_block(base, x + c * cell, y + r * cell, dot, dot);
++			}
++		}
++	}
++}
++
++static void
++muyu_vc_bigrow(unsigned long base, unsigned int y, unsigned int cell,
++    const unsigned char *v, unsigned int n)
++{
++	unsigned int step = cell * 4;           /* three cells of glyph plus one cell of gap */
++	unsigned int wide = (n - 1) * step + cell * 3;
++	unsigned int x = (vinfo.v_width - wide) / 2;
++
++	for (unsigned int i = 0; i < n; i++) {
++		muyu_vc_bigchar(base, x + i * step, y, cell, v[i]);
++	}
++}
++
++int
++muyu_vc_pram_bigpage(void)
++{
++	extern uint64_t muyu_pram_info[9] __attribute__((weak));
++	unsigned long base = vinfo.v_baseaddr;
++	unsigned char row[8];
++	unsigned int cell, y0, i;
++	uint64_t magic, src, loglen, sslen, kept;
++
++	if (muyu_vc_frozen || base == 0 || vinfo.v_depth != 32 ||
++	    vinfo.v_rowbytes == 0 || vinfo.v_width < 800 || vinfo.v_height < 600) {
++		return 0;
++	}
++	if (muyu_pram_info == 0) {
++		return 0;
++	}
++	magic = muyu_pram_info[3];
++	src = muyu_pram_info[2];
++	loglen = muyu_pram_info[5] / 1024;
++	sslen = muyu_pram_info[7] / 1024;
++	kept = muyu_pram_info[8] / 1024;
++
++	/* Black first.  The console underneath is still full of boot text, and white blocks on top of
++	 * 8x16 glyphs is unreadable; wiping 27 MiB costs far less than one wasted photograph. */
++	for (unsigned int y = 0; y < vinfo.v_height; y++) {
++		uint32_t *r = (uint32_t *)(base + (unsigned long)y * vinfo.v_rowbytes);
++
++		for (unsigned int x = 0; x < vinfo.v_width; x++) {
++			r[x] = 0;
++		}
++	}
++
++	cell = vinfo.v_width / 56;
++	if (cell < 24) {
++		cell = 24;
++	}
++	if (cell > 96) {
++		cell = 96;
++	}
++	/* three rows of five cells, two gaps of two cells: nineteen cells tall, centred */
++	y0 = (vinfo.v_height - cell * 19) / 2;
++
++	for (i = 0; i < 8; i++) {
++		row[i] = (unsigned char)((magic >> (28 - 4 * i)) & 0xf);
++	}
++	muyu_vc_bigrow(base, y0, cell, row, 8);
++
++	row[0] = (unsigned char)src;
++	for (i = 0; i < 3; i++) {
++		unsigned int div = (i == 0) ? 100 : (i == 1) ? 10 : 1;
++
++		row[1 + i] = (unsigned char)((loglen / div) % 10);
++		row[4 + i] = (unsigned char)((sslen / div) % 10);
++	}
++	muyu_vc_bigrow(base, y0 + cell * 7, cell, row, 7);
++
++	for (i = 0; i < 3; i++) {
++		unsigned int div = (i == 0) ? 100 : (i == 1) ? 10 : 1;
++
++		row[i] = (unsigned char)((kept / div) % 10);
++	}
++	row[3] = 1;
++	row[4] = 5;
++	row[5] = 9;
++	muyu_vc_bigrow(base, y0 + cell * 14, cell, row, 6);
++
++	muyu_vc_frozen = 1;
++	return 1;
++}
++
++static int
++muyu_vc_char_protected(unsigned int xx, unsigned int yy)
++{
++	unsigned int px0, py0, px1, py1;
++
++	if (muyu_vc_st_x1 == 0) {
++		return 0;
++	}
++	px0 = xx * ISO_CHAR_WIDTH;
++	py0 = yy * ISO_CHAR_HEIGHT;
++	px1 = px0 + ISO_CHAR_WIDTH;
++	py1 = py0 + ISO_CHAR_HEIGHT;
++
++	return !(px1 <= muyu_vc_st_x0 || px0 >= muyu_vc_st_x1 ||
++	    py1 <= muyu_vc_st_y0 || py0 >= muyu_vc_st_y1);
++}
++
++void
++muyu_vc_bar(unsigned int n)
++{
++	unsigned long base = vinfo.v_baseaddr;
++
++	if (muyu_vc_frozen) {
++		return;
++	}
++
++	if (base == 0 || vinfo.v_rowbytes == 0 || vinfo.v_depth != 32 ||
++	    vinfo.v_width < 128 || vinfo.v_height < 64) {
++		return;
++	}
++	muyu_vc_status_paint();
++	if (n > 40) {
++		n = 40;
++	}
++	for (unsigned int i = 0; i < n; i++) {
++		/* copy A: bottom edge, growing right */
++		muyu_vc_block(base, 8 + i * 20, vinfo.v_height - 28, 14, 20);
++		/* copy B: right edge, growing down from half the nominal height */
++		muyu_vc_block(base, vinfo.v_width - 40, vinfo.v_height / 2 + i * 20, 14, 14);
++	}
++}
++
+ /*
+  * Video Console (Back-End)
+  * ------------------------
+@@ -1618,6 +2158,14 @@ vc_paint_char(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+ 	if (!vinfo.v_depth) {
+ 		return;
+ 	}
++	/* u143: leave the status rectangle alone.  A log line is worth less here than a number
++	 * that stays readable no matter how fast userspace writes to the console. */
++	if (muyu_vc_char_protected(xx, yy)) {
++		return;
++	}
++	if (muyu_vc_frozen) {
++		return;
++	}
+ 
+ 	switch (vinfo.v_depth) {
+ 	case 8:
+@@ -1736,7 +2284,7 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ {
+ 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || muyu_vc_frozen) {
+ 		return;
+ 	}
+ 
+@@ -1763,6 +2311,8 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ 			to -= rowline;
+ 		}
+ 	}
++	/* u143: the scroll just moved the status digits up with everything else; put them back. */
++	muyu_vc_status_paint();
+ }
+ 
+ static void
+@@ -1770,7 +2320,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ {
+ 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
+ 
+-	if (!vinfo.v_depth) {
++	if (!vinfo.v_depth || muyu_vc_frozen) {
+ 		return;
+ 	}
+ 
+@@ -1796,6 +2346,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ 			to += rowline;
+ 		}
+ 	}
++	muyu_vc_status_paint();
+ }
+ 
+ static void
+@@ -2896,6 +3447,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 			vinfo = new_vinfo;
+ 		}
+ 
++		boot_progress_bind(vinfo.v_baseaddr, vinfo.v_width, vinfo.v_height,
++		    vinfo.v_rowbytes, vinfo.v_depth);
++
+ 		// If we changed the virtual address, remove the old mapping
+ 		if (newVideoVirt != 0) {
+ 			if (lastVideoVirt && lastVideoMapSize) {                                                /* Was the framebuffer mapped before? */
+@@ -3048,6 +3602,10 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 	}
+ #endif
+ 	}
++
++	/* Console initialization/acquisition may clear the existing mapping. */
++	boot_progress_bind(vinfo.v_baseaddr, vinfo.v_width, vinfo.v_height,
++	    vinfo.v_rowbytes, vinfo.v_depth);
+ }
+ 
+ void vcattach(void); /* XXX gcc 4 warning cleanup */
+@@ -3057,6 +3615,20 @@ vcattach(void)
+ {
+ 	vm_initialized = TRUE;
+ 
++	/* muyu: DarwinBoot leaves its handoff text on the panel in a 2x font, and XNU's console draws a
++	 * smaller font over the same rows, so every console line (panic dumps included) lands on top of
++	 * large leftover glyphs and reads as garbage. Clear once, using the console's own geometry, so
++	 * the text console starts on black. Gated on the same boot argument the port already uses for
++	 * the text console, so a normal graphics boot is unchanged. */
++	{
++		boolean_t muyu_text_console = FALSE;
++		if (PE_parse_boot_argn("-bravearktextconsole", &muyu_text_console, sizeof(muyu_text_console)) &&
++		    muyu_text_console) {
++			initialize_screen(NULL, kPETextScreen);
++			vc_clear_screen(0, 0, 0, vinfo.v_rows, 2);
++		}
++	}
++
+ #if defined(CONFIG_VC_PROGRESS_METER_SUPPORT)
+ 	const boot_args * bootargs  = (typeof(bootargs))PE_state.bootArgs;
+ 
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index db1c4a0..b5837eb 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -81,6 +81,33 @@ vm_offset_t gPanicBase = 0;
+ unsigned int gPanicSize;
+ struct embedded_panic_header *panic_info = NULL;
+ 
++/*
++ * u157: what the PREVIOUS session left in the panic region.
++ *
++ * check_for_panic_log() zeroes the region right after inspecting it, so anything worth seeing has
++ * to be copied out first and printed later, when the console exists.
++ *
++ * Nothing here writes to the region. This build answers one question that has been assumed rather
++ * than measured since 2026-10-25 ("pram does not survive a reset, magic=0 bytes=0"): is gPanicBase
++ * the pram at 0xFF800000, or the kernel-RAM fallback added in u114? Only the first can carry a
++ * panic text across a reset at all, and only the header below can say which one we got.
++ */
++#define MUYU_PREV_TEXT_MAX 512
++char muyu_prev_text[MUYU_PREV_TEXT_MAX];
++static unsigned int muyu_prev_text_len;
++static uint32_t muyu_prev_magic, muyu_prev_ver, muyu_prev_flags;
++static uint32_t muyu_prev_log_off, muyu_prev_log_len;
++static uint32_t muyu_prev_ss_off, muyu_prev_ss_len;
++static int muyu_prev_from_pram;
++
++/*
++ * The same numbers, exported for the heartbeat page.  The only consumer was muyu_usb_debug.c, deleted
++ * 2026-11-08, so nothing reads them today; the weak hooks below are what keeps this file building. pexpert has
++ * no snprintf, so they travel as numbers and the BSD side does the formatting.
++ * Layout: base, size, from_pram, magic, log_off, log_len, ss_off, ss_len, text_len.
++ */
++uint64_t muyu_pram_info[9];
++
+ #if (DEVELOPMENT || DEBUG) && defined(XNU_TARGET_OS_BRIDGE)
+ /*
+  * On DEVELOPMENT bridgeOS, we map the x86 panic region
+@@ -98,6 +124,22 @@ static unsigned int panic_text_len;
+ /* Whether a console is standing by for panic logging */
+ static boolean_t panic_console_available = FALSE;
+ 
++/*
++ * u114: this port boots through fastboot -> UEFI, so there is no iBoot panic region at all: the
++ * device tree carries neither [pram]/reg nor /chosen:embedded-panic-log-size, check_for_panic_log()
++ * bails at the first lookup, gPanicBase stays 0 and panic_info stays NULL. SavePanicInfo() then
++ * spins on "while (!panic_info || panic_info->eph_panic_log_offset == 0)" - except clang drops the
++ * null check as redundant with the dereference, so it *dereferences* NULL: measured as
++ * "Kernel data abort at pc 0xfffffff00aefb7c4 (_SavePanicInfo + 0x5c)". That fault is a second
++ * panic, which lands in the same code again, so every panic became a 5-deep cascade
++ * (max_debugger_entry_count) that pushed the real report off the screen.
++ *
++ * Back the panic log with plain kernel RAM instead: the embedded panic header becomes real, the
++ * whole panic log / stackshot / "Debugger message" path works, and one panic produces one report.
++ */
++#define MUYU_PANIC_REGION_SIZE (256 * 1024)
++static char muyu_panic_region[MUYU_PANIC_REGION_SIZE] __attribute__((aligned(4096)));
++
+ /* socd trace ram attributes */
+ static SECURITY_READ_ONLY_LATE(vm_offset_t) socd_trace_ram_base = 0;
+ static SECURITY_READ_ONLY_LATE(vm_size_t) socd_trace_ram_size = 0;
+@@ -128,7 +170,7 @@ pe_init_fill_buffer_from_property(DTEntry entry, const char *property_name, char
+ static void
+ check_for_panic_log(void)
+ {
+-#ifdef PLATFORM_PANIC_LOG_PADDR
++#if defined(PLATFORM_PANIC_LOG_PADDR) && !(defined(XNU_DT_PANIC_REGION) && XNU_DT_PANIC_REGION)
+ 	gPanicBase = ml_io_map_wcomb(PLATFORM_PANIC_LOG_PADDR, PLATFORM_PANIC_LOG_SIZE);
+ 	panic_text_len = PLATFORM_PANIC_LOG_SIZE - sizeof(struct embedded_panic_header);
+ 	gPanicSize = PLATFORM_PANIC_LOG_SIZE;
+@@ -158,7 +200,10 @@ check_for_panic_log(void)
+ 		return;
+ 	}
+ 
+-	if (kSuccess != SecureDTGetProperty(entry, "reg", (void const **)&reg_prop, &size)) {
++	if (kSuccess != SecureDTGetProperty(entry, "reg", (void const **)&reg_prop, &size) ||
++	    size != 2 * sizeof(*reg_prop) || !reg_prop[0] ||
++	    reg_prop[1] < sizeof(struct embedded_panic_header) ||
++	    reg_prop[0] > UINTPTR_MAX - reg_prop[1]) {
+ 		return;
+ 	}
+ 
+@@ -166,11 +211,17 @@ check_for_panic_log(void)
+ 		return;
+ 	}
+ 
+-	if (kSuccess != SecureDTGetProperty(chosen, "embedded-panic-log-size", (void const **) &panic_region_length, &size)) {
++	if (kSuccess != SecureDTGetProperty(chosen, "embedded-panic-log-size", (void const **) &panic_region_length, &size) ||
++	    size != sizeof(*panic_region_length) ||
++	    panic_region_length[0] < sizeof(struct embedded_panic_header) ||
++	    panic_region_length[0] > reg_prop[1]) {
+ 		return;
+ 	}
+ 
+ 	gPanicBase = ml_io_map_wcomb(reg_prop[0], panic_region_length[0]);
++	if (!gPanicBase) {
++		return;
++	}
+ 
+ 	/* Deduct the size of the panic header from the panic region size */
+ 	panic_text_len = panic_region_length[0] - sizeof(struct embedded_panic_header);
+@@ -192,6 +243,28 @@ check_for_panic_log(void)
+ #endif
+ 	panic_info = (struct embedded_panic_header *)gPanicBase;
+ 
++	/* u157: capture the header before the region is zeroed a few lines below. */
++	muyu_prev_from_pram = 1;
++	muyu_prev_magic = panic_info->eph_magic;
++	muyu_prev_ver = panic_info->eph_version;
++	muyu_prev_flags = (uint32_t)panic_info->eph_panic_flags;
++	muyu_prev_log_off = panic_info->eph_panic_log_offset;
++	muyu_prev_log_len = panic_info->eph_panic_log_len;
++	muyu_prev_ss_off = panic_info->eph_stackshot_offset;
++	muyu_prev_ss_len = panic_info->eph_stackshot_len;
++	if (muyu_prev_magic == EMBEDDED_PANIC_MAGIC &&
++	    muyu_prev_log_off >= sizeof(struct embedded_panic_header) &&
++	    muyu_prev_log_len > 0 &&
++	    (uint64_t)muyu_prev_log_off + muyu_prev_log_len <= (uint64_t)gPanicSize) {
++		unsigned int n = muyu_prev_log_len;
++		if (n > MUYU_PREV_TEXT_MAX - 1) {
++			n = MUYU_PREV_TEXT_MAX - 1;
++		}
++		bcopy((const char *)gPanicBase + muyu_prev_log_off, muyu_prev_text, n);
++		muyu_prev_text[n] = 0;
++		muyu_prev_text_len = n;
++	}
++
+ 	/* Check if a shared memory console is running in the panic buffer */
+ 	if (panic_info->eph_magic == 'SHMC') {
+ 		panic_console_available = TRUE;
+@@ -552,11 +625,40 @@ PE_create_console(void)
+ 	 */
+ 	check_for_panic_log();
+ 
++	/* u114: no iBoot panic region on this boot chain (see muyu_panic_region). Install the
++	 * RAM-backed one before anything (PE_init_panicheader / debug_log_init) looks at it. */
++	if (!gPanicBase) {
++		panic_text_len = MUYU_PANIC_REGION_SIZE - sizeof(struct embedded_panic_header);
++		gPanicSize = MUYU_PANIC_REGION_SIZE;
++		gPanicBase = (vm_offset_t)muyu_panic_region;
++		panic_info = (struct embedded_panic_header *)gPanicBase;
++		bzero((void *)gPanicBase, gPanicSize);
++		printf("[u114] panic region: using %u KiB of kernel RAM at 0x%llx\n",
++		    (unsigned)(MUYU_PANIC_REGION_SIZE / 1024), (unsigned long long)gPanicBase);
++	}
++
+ 	if (PE_state.video.v_display) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+ 	}
++
++	/* u157: where the panic region actually is, and what the last session left in it. */
++	muyu_pram_info[0] = (uint64_t)gPanicBase;
++	muyu_pram_info[1] = (uint64_t)gPanicSize;
++	muyu_pram_info[2] = (uint64_t)(muyu_prev_from_pram ? 1 : 0);
++	muyu_pram_info[3] = (uint64_t)muyu_prev_magic;
++	muyu_pram_info[4] = (uint64_t)muyu_prev_log_off;
++	muyu_pram_info[5] = (uint64_t)muyu_prev_log_len;
++	muyu_pram_info[6] = (uint64_t)muyu_prev_ss_off;
++	muyu_pram_info[7] = (uint64_t)muyu_prev_ss_len;
++	muyu_pram_info[8] = (uint64_t)muyu_prev_text_len;
++	printf("[u157] panic base=0x%llx size=%u src=%s\n",
++	    (unsigned long long)gPanicBase, gPanicSize,
++	    muyu_prev_from_pram ? "pram" : "ram");
++	printf("[u157] prev magic=0x%08x log=%u+%u ss=%u+%u kept=%u\n",
++	    muyu_prev_magic, muyu_prev_log_off, muyu_prev_log_len,
++	    muyu_prev_ss_off, muyu_prev_ss_len, muyu_prev_text_len);
+ }
+ 
+ int
+@@ -718,8 +820,10 @@ PE_update_panicheader_nestedpanic()
+ 	 * if the panic header pointer is bogus (e.g. someone stomped on it) then bail.
+ 	 */
+ 	if (!panic_info) {
+-		/* if this happens in development then blow up bigly */
+-		assert(panic_info);
++		/* u113: on this port the boot chain never publishes an embedded panic header region, so
++		 * panic_info is NULL by construction. The development "blow up bigly" assert below turned
++		 * every nested panic into a fresh panic, cascading to max_debugger_entry_count and pushing
++		 * the real report (and the [u101 ...] line inside it) off the screen. Bail out instead. */
+ 		return;
+ 	}
+ 

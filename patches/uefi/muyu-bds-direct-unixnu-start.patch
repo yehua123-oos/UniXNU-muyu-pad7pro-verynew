@@ -1,0 +1,334 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index fdf407b..4f769ae 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -7,6 +7,10 @@
+ 
+ #include <Library/PcdLib.h>
+ #include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/UefiLib.h>
++#include <Pi/PiFirmwareFile.h>
++#include <Protocol/FirmwareVolume2.h>
+ #include <Library/AcpiTableUpdateLib.h>
+ #include <Library/DeviceBootManagerLib.h>
+ #include <Library/PlatformBootManagerLib.h>
+@@ -34,6 +38,126 @@ STATIC UINTN YPos = 0;
+ //
+ STATIC CONST CHAR8 *ComboMessage = "[Volume Up] Boot Manager";
+ 
++// UniXNU.efi in the firmware volume (FILE_GUID in UniXNUPkg/Application/UniXNU).
++STATIC EFI_GUID mUniXNUFileGuid = {
++  0x9B665204, 0xA133, 0x47A2, { 0x93, 0x96, 0x9E, 0x2B, 0x37, 0x0A, 0x4E, 0x25 }
++};
++
++STATIC
++VOID
++DrawUniXNUDirectStartProgress (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop,
++  IN UINTN                         Stage
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Colour;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL   *LocatedGop;
++  EFI_STATUS                     Status;
++  UINT32                         BlockEnd;
++  UINT32                         BlockStart;
++  UINT32                         Gap;
++  UINT32                         Height;
++  UINT32                         Index;
++  UINT32                         StripWidth;
++  UINT32                         Width;
++
++  if ((Stage < 1) ||
++      (Stage > 6))
++  {
++    return;
++  }
++
++  if (Gop == NULL) {
++    LocatedGop = NULL;
++    Status     = EFI_NOT_FOUND;
++    if (gST->ConsoleOutHandle != NULL) {
++      Status = gBS->HandleProtocol (
++                      gST->ConsoleOutHandle,
++                      &gEfiGraphicsOutputProtocolGuid,
++                      (VOID **)&LocatedGop
++                      );
++    }
++    if (EFI_ERROR (Status)) {
++      Status = gBS->LocateProtocol (
++                      &gEfiGraphicsOutputProtocolGuid,
++                      NULL,
++                      (VOID **)&LocatedGop
++                      );
++    }
++    if (EFI_ERROR (Status)) {
++      return;
++    }
++    Gop = LocatedGop;
++  }
++
++  if ((Gop->Mode == NULL) || (Gop->Mode->Info == NULL)) {
++    return;
++  }
++
++  Width      = Gop->Mode->Info->HorizontalResolution;
++  Height     = Gop->Mode->Info->VerticalResolution;
++  StripWidth = Width / 64;
++  if (StripWidth < 16) {
++    StripWidth = 16;
++  }
++  if ((Width < StripWidth) || (Height < 8)) {
++    return;
++  }
++
++  Gap = Height / 256;
++  for (Index = 0; Index < 6; Index++) {
++    BlockStart = Index * Height / 6 + Gap / 2;
++    BlockEnd   = (Index + 1) * Height / 6 - Gap / 2;
++    if (Index + 1 == 6) {
++      BlockEnd = Height;
++    }
++
++    if (Index < Stage) {
++      switch (Index) {
++        case 0:
++          Colour.Red = 0xFF; Colour.Green = 0xFF; Colour.Blue = 0x00;
++          break;
++        case 1:
++          Colour.Red = 0xFF; Colour.Green = 0x80; Colour.Blue = 0x00;
++          break;
++        case 2:
++          Colour.Red = 0x00; Colour.Green = 0x40; Colour.Blue = 0xFF;
++          break;
++        case 3:
++          Colour.Red = 0x00; Colour.Green = 0xFF; Colour.Blue = 0xFF;
++          break;
++        case 4:
++          Colour.Red = 0xFF; Colour.Green = 0x00; Colour.Blue = 0xFF;
++          break;
++        default:
++          Colour.Red = 0xFF; Colour.Green = 0xFF; Colour.Blue = 0xFF;
++          break;
++      }
++    } else {
++      Colour.Red = 0x20; Colour.Green = 0x20; Colour.Blue = 0x20;
++    }
++    Colour.Reserved = 0x00;
++
++    Status = Gop->Blt (
++                    Gop,
++                    &Colour,
++                    EfiBltVideoFill,
++                    0,
++                    0,
++                    0,
++                    BlockStart,
++                    StripWidth,
++                    BlockEnd - BlockStart,
++                    0
++                    );
++    if (EFI_ERROR (Status)) {
++      return;
++    }
++  }
++
++  gBS->Stall (750000);
++}
++
+ VOID
+ EFIAPI
+ PlatformBootManagerBeforeConsole ()
+@@ -95,6 +219,149 @@ PostGopSetup (OUT EFI_GRAPHICS_OUTPUT_PROTOCOL **GopProtocol)
+   *GopProtocol = LocalGopProtocol;
+ }
+ 
++STATIC
++EFI_STATUS
++FindUniXNUImageInFv (
++  OUT VOID                          **Buffer,
++  OUT UINTN                         *Size,
++  OUT EFI_DEVICE_PATH_PROTOCOL      **DevicePath
++  )
++{
++  EFI_STATUS                      Status;
++  EFI_HANDLE                      *HandleBuffer;
++  UINTN                           HandleCount;
++  UINTN                           Index;
++  EFI_FIRMWARE_VOLUME2_PROTOCOL   *Fv;
++  EFI_DEVICE_PATH_PROTOCOL        *FvDevicePath;
++  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH  FileNode = { 0 };
++  VOID                            *SectionBuffer;
++  UINTN                           SectionSize;
++  UINT32                          AuthenticationStatus;
++
++  if ((Buffer == NULL) || (Size == NULL) || (DevicePath == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  *Buffer     = NULL;
++  *Size       = 0;
++  *DevicePath = NULL;
++  HandleBuffer = NULL;
++  HandleCount  = 0;
++  Status       = gBS->LocateHandleBuffer (
++                        ByProtocol,
++                        &gEfiFirmwareVolume2ProtocolGuid,
++                        NULL,
++                        &HandleCount,
++                        &HandleBuffer
++                        );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = EFI_NOT_FOUND;
++  for (Index = 0; Index < HandleCount; Index++) {
++    Fv = NULL;
++    if (EFI_ERROR (gBS->HandleProtocol (
++                         HandleBuffer[Index],
++                         &gEfiFirmwareVolume2ProtocolGuid,
++                         (VOID **)&Fv
++                         )))
++    {
++      continue;
++    }
++
++    SectionBuffer = NULL;
++    SectionSize   = 0;
++    if (EFI_ERROR (Fv->ReadSection (
++                         Fv,
++                         &mUniXNUFileGuid,
++                         EFI_SECTION_PE32,
++                         0,
++                         &SectionBuffer,
++                         &SectionSize,
++                         &AuthenticationStatus
++                         )))
++    {
++      continue;
++    }
++
++    FvDevicePath = DevicePathFromHandle (HandleBuffer[Index]);
++    if (FvDevicePath == NULL) {
++      FreePool (SectionBuffer);
++      continue;
++    }
++
++    EfiInitializeFwVolDevicepathNode (&FileNode, &mUniXNUFileGuid);
++    *DevicePath = AppendDevicePathNode (
++                    FvDevicePath,
++                    (EFI_DEVICE_PATH_PROTOCOL *)&FileNode
++                    );
++    if (*DevicePath == NULL) {
++      FreePool (SectionBuffer);
++      Status = EFI_OUT_OF_RESOURCES;
++      break;
++    }
++
++    *Buffer = SectionBuffer;
++    *Size   = SectionSize;
++    Status  = EFI_SUCCESS;
++    break;
++  }
++
++  if (HandleBuffer != NULL) {
++    FreePool (HandleBuffer);
++  }
++  return Status;
++}
++
++// Start UniXNU directly after BDS has initialized the console.
++//
++// The full firmware-volume file path keeps image verification enabled while
++// allowing DxeImageVerificationLib to classify UniXNU as an FV image.
++STATIC
++VOID
++StartUniXNUApplication (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *GopProtocol
++  )
++{
++  EFI_STATUS                Status;
++  EFI_HANDLE                Image;
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
++  VOID                      *Buffer;
++  UINTN                     Size;
++
++  DrawUniXNUDirectStartProgress (GopProtocol, 3);
++
++  Status = FindUniXNUImageInFv (&Buffer, &Size, &DevicePath);
++  if (EFI_ERROR (Status)) {
++    Print (L"muyu: UniXNU FV image lookup failed (%r)\n", Status);
++    return;
++  }
++  DrawUniXNUDirectStartProgress (GopProtocol, 4);
++
++  Image  = NULL;
++  Status = gBS->LoadImage (
++                  FALSE,
++                  gImageHandle,
++                  DevicePath,
++                  Buffer,
++                  Size,
++                  &Image
++                  );
++  FreePool (Buffer);
++  FreePool (DevicePath);
++  if (EFI_ERROR (Status)) {
++    Print (L"muyu: UniXNU LoadImage failed (%r)\n", Status);
++    return;
++  }
++  DrawUniXNUDirectStartProgress (GopProtocol, 5);
++
++  Print (L"muyu: UniXNU starting\n");
++  DrawUniXNUDirectStartProgress (GopProtocol, 6);
++  Status = gBS->StartImage (Image, NULL, NULL);
++  Print (L"muyu: UniXNU returned (%r)\n", Status);
++}
++
+ VOID
+ EFIAPI
+ PlatformBootManagerAfterConsole ()
+@@ -102,6 +369,9 @@ PlatformBootManagerAfterConsole ()
+   EFI_STATUS                    Status      = EFI_SUCCESS;
+   EFI_GRAPHICS_OUTPUT_PROTOCOL *GopProtocol = NULL;
+ 
++  // Mark callback entry before later platform callbacks can fault.
++  DrawUniXNUDirectStartProgress (NULL, 1);
++
+   // Post Setup GOP
+   PostGopSetup (&GopProtocol);
+ 
+@@ -123,6 +393,13 @@ PlatformBootManagerAfterConsole ()
+     YPos = ScreenHeight * 48 / 50;
+   }
+ 
++  // Mark the direct-start handoff after the earlier console callbacks.
++  DrawUniXNUDirectStartProgress (GopProtocol, 2);
++
++  // Start UniXNU before the platform after-console callback. The Qualcomm
++  // implementation signals the SD-card init event here and can stall.
++  StartUniXNUApplication (GopProtocol);
++
+   // Execute Secondary After Console
+   DeviceBootManagerAfterConsole ();
+ }
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+index 2310dc6..ffb56f9 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+@@ -36,6 +36,7 @@
+   MsBootOptionsLib
+   BootGraphicsLib
+   DevicePathLib
++  UefiLib
+   PrintLib
+ 
+ [Pcd]
+@@ -47,4 +48,5 @@
+ [Protocols]
+   gKeypadDeviceProtocolGuid
+   gEfiGraphicsOutputProtocolGuid
++  gEfiFirmwareVolume2ProtocolGuid
+   gEfiSimpleTextInputExProtocolGuid

@@ -1,0 +1,27 @@
+Port the one-shot dyld signPointer diagnostic from Uke's
+zzzz-sheng-ipados27-bringup.patch. Keeps the native PAC signature path
+(pager->dyld_a_key drives pmap_sign_user_ptr) and logs the first pointer's
+key, discriminator, a_key and result for bring-up evidence.
+
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -586,11 +586,19 @@ signPointer(
+ 	switch (key) {
+ 	case ptrauth_key_asia:
+ 	case ptrauth_key_asda:
+ 		if (pager->dyld_a_key == 0 || arm_user_jop_disabled()) {
+ 			*signedAddr = unsignedAddr;
+ 		} else {
+ 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
+ 		}
++		static int sheng_sign_logged = 0;
++		if (!sheng_sign_logged) {
++			sheng_sign_logged = 1;
++			printf("sheng-sign: unsignedAddr=0x%llx key=%d addrDiv=%d diversity=0x%x disc=0x%llx a_key=0x%llx result=0x%llx\n",
++			    (unsigned long long)unsignedAddr, key, addrDiv, diversity,
++			    (unsigned long long)extendedDiscriminator, (unsigned long long)pager->dyld_a_key,
++			    (unsigned long long)*signedAddr);
++		}
+ 		break;
+ 
+ 	default:

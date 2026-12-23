@@ -1,0 +1,1267 @@
+name: build-muyu-uefi-fd
+
+# Builds the Mu-Silicium FD with the UniXNU RAM disk, boot manager and
+# DarwinBoot loader embedded in FVMAIN. A successful run proves only that the
+# offline firmware image was built and parsed; M4 still needs a real device to
+# enter UEFI and produce attributable serial/video evidence.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - muyu-ipados27
+    paths:
+      - .github/workflows/build-muyu-firmware.yml
+      - board.toml
+      - patches/uefi/**
+      - scripts/verify-firmware-fd.py
+      - scripts/test-verify-firmware-fd.py
+      - scripts/verify-darwinboot-stage-probe.py
+      - scripts/test-darwinboot-staged-fileset.py
+      - scripts/verify-unixnu-handoff-probe.py
+      - firmware/unixnu-diagnostic.toml
+      - scripts/verify-bds-direct-unixnu-start.py
+      - scripts/verify-mu-sec-entry-arg.py
+      - scripts/verify-m5-boot-fdt.py
+      - scripts/test-verify-m5-boot-fdt.py
+
+concurrency:
+  group: build-muyu-uefi-fd
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UNIXNU_REPOSITORY: Echo76945/UniXNU
+  UNIXNU_SHA: 5fb27f3eece0512210eecfea18c551600db8e5b3
+  MU_SILICIUM_REPOSITORY: Project-Silicium/Mu-Silicium
+  MU_SILICIUM_SHA: 30cadfb43a8c2a234117a5503ca5b5c0058116c1
+  MU_BASECORE_SHA: c96049e1353260dadb7477a5ab70dec868db6c65
+  ONECRYPTO_URL: https://github.com/microsoft/mu_crypto_release/releases/download/v1.2.0-OneCrypto/OneCrypto-Accelerated.zip
+  ONECRYPTO_SHA256: 7ef5c2a45711032904008700a89d3c33b93e7329b847199fe59dd71b1ba40d3b
+  FD_SIZE: "3145728"
+  FD_SHA256_EXPECTED_SIZE_ONLY: "true"
+
+jobs:
+  firmware:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out the pinned UniXNU source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.UNIXNU_REPOSITORY }}
+          ref: ${{ env.UNIXNU_SHA }}
+          path: unixnu
+          submodules: false
+          persist-credentials: false
+
+      - name: Check out the pinned Mu-Silicium source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.MU_SILICIUM_REPOSITORY }}
+          ref: ${{ env.MU_SILICIUM_SHA }}
+          path: Mu-Silicium
+          submodules: false
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Verify source pins
+        run: |
+          fail() { echo "::error::$1" >&2; exit 1; }
+          test "$(git -C unixnu rev-parse HEAD)" = "$UNIXNU_SHA" ||
+            fail "UniXNU moved from $UNIXNU_SHA"
+          test "$(git -C Mu-Silicium rev-parse HEAD)" = "$MU_SILICIUM_SHA" ||
+            fail "Mu-Silicium moved from $MU_SILICIUM_SHA"
+          test "$(git -C unixnu rev-parse HEAD:drivers/DarwinBoot)" = \
+            "5243c68ec332a227fe3680cd5da6d5a0e127035c" ||
+            fail "DarwinBoot pin is not 5243c68"
+          test -f device/patches/uefi/muyu-unixnu-integration.patch
+          test -f device/scripts/verify-firmware-fd.py
+
+      - name: Read the device SoC pin
+        id: soc-pin
+        run: |
+          soc_sha="$(
+            python3 - "$GITHUB_WORKSPACE/device/feeds.toml" <<'PY'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          sources = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get(
+              "source", []
+          )
+          matches = [
+              entry
+              for entry in sources
+              if entry.get("kind") == "soc" and entry.get("name") == "sm7675"
+          ]
+          if len(matches) != 1:
+              raise SystemExit(
+                  f"expected one sm7675 SoC source, found {len(matches)}"
+              )
+          commit = matches[0].get("commit", "")
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              raise SystemExit(f"invalid sm7675 source pin: {commit!r}")
+          print(commit)
+          PY
+          )"
+          test "${#soc_sha}" -eq 40
+          echo "soc_sha=$soc_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Test the firmware verifier
+        run: python3 device/scripts/test-verify-firmware-fd.py
+
+      - name: Apply the UniXNU bootimg DTB compatibility patch
+        run: |
+          patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-unixnu-bootimg-existing-dtb.patch"
+          git -C unixnu apply --check "$patch"
+          git -C unixnu apply "$patch"
+          grep -q -A4 'for node in nodes:' unixnu/scripts/unixnu/bootimg.py
+          grep -q "if 'FDT_ERR_EXISTS' not in str(error):" \
+            unixnu/scripts/unixnu/bootimg.py
+
+      - name: Apply and verify the UniXNU handoff and payload probes
+        run: |
+          patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-unixnu-handoff-probe.patch"
+          test -f "$patch"
+          git -C unixnu apply --check "$patch"
+          git -C unixnu apply "$patch"
+          git -C unixnu add -N \
+            package/UniXNUPkg/Library/UniXNULib/HandoffProbe.c
+          git -C unixnu diff --check
+
+      - name: Apply and verify the DarwinBoot stage probe
+        run: |
+          pin="5243c68ec332a227fe3680cd5da6d5a0e127035c"
+          patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-darwinboot-stage-probe.patch"
+          test -f "$patch"
+          git -C unixnu submodule update --init --depth 1 -- drivers/DarwinBoot
+          test "$(git -C unixnu/drivers/DarwinBoot rev-parse HEAD)" = "$pin"
+          test -z "$(git -C unixnu/drivers/DarwinBoot status --porcelain)"
+          git -C unixnu/drivers/DarwinBoot apply --check "$patch"
+          git -C unixnu/drivers/DarwinBoot apply "$patch"
+          staged_patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-darwinboot-staged-fileset.patch"
+          git -C unixnu/drivers/DarwinBoot apply --check "$staged_patch"
+          git -C unixnu/drivers/DarwinBoot apply "$staged_patch"
+          git -C unixnu/drivers/DarwinBoot diff --check
+          python3 device/scripts/test-darwinboot-staged-fileset.py unixnu/drivers/DarwinBoot
+          python3 device/scripts/verify-darwinboot-stage-probe.py \
+            unixnu/drivers/DarwinBoot \
+            --json "$RUNNER_TEMP/darwinboot-stage-probe-verification.json"
+
+      - name: Initialize the Mu-Silicium submodules
+        run: |
+          git -C Mu-Silicium submodule update --init --depth 1 -- \
+            Binaries \
+            Common/Mu \
+            Common/Mu_OEM_Sample \
+            Mu_Basecore \
+            Silicium-ACPI \
+            Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
+          git -C Mu-Silicium/Mu_Basecore submodule update --init --depth 1 -- \
+            BaseTools/Source/C/BrotliCompress/brotli \
+            MdePkg/Library/BaseFdtLib/libfdt
+          test "$(git -C Mu-Silicium/Mu_Basecore rev-parse HEAD)" = "$MU_BASECORE_SHA"
+          git -C Mu-Silicium submodule status --recursive | tee "$RUNNER_TEMP/submodules.txt"
+
+      - name: Download and verify the pinned OneCrypto AARCH64 binaries
+        run: |
+          archive="$RUNNER_TEMP/OneCrypto-Accelerated-v1.2.0.zip"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 2 \
+            --connect-timeout 20 --max-time 600 \
+            "$ONECRYPTO_URL" --output "$archive"
+          printf '%s  %s\n' "$ONECRYPTO_SHA256" "$archive" | shasum -a 256 -c -
+
+          extract="$RUNNER_TEMP/onecrypto-v1.2.0"
+          mkdir -p "$extract"
+          python3 -m zipfile -e "$archive" "$extract"
+          source="$extract/DEBUG/AARCH64"
+          for file in \
+            OneCryptoBin/OneCryptoBinDxe.efi \
+            OneCryptoBin/OneCryptoBinDxe.depex \
+            OneCryptoBin/OneCryptoBinDxe.inf \
+            OneCryptoLoaders/OneCryptoLoaderDxe.efi \
+            OneCryptoLoaders/OneCryptoLoaderDxe.depex \
+            OneCryptoLoaders/OneCryptoLoaderDxe.inf; do
+            test -f "$source/$file" || {
+              echo "::error::OneCrypto package is missing $file"
+              exit 1
+            }
+          done
+
+          grep -qi 'FILE_GUID.*A7D8A8E6-2B1C-4D5F-9E3A-1C8F6B2D4E5A' \
+            "$source/OneCryptoBin/OneCryptoBinDxe.inf"
+          grep -qi 'FILE_GUID.*4F25834D-11D0-4A8F-9860-72B303B9F242' \
+            "$source/OneCryptoLoaders/OneCryptoLoaderDxe.inf"
+          echo "ONE_CRYPTO_PATH=$source" >> "$GITHUB_ENV"
+          (
+            cd "$source"
+            shasum -a 256 \
+              OneCryptoBin/OneCryptoBinDxe.efi \
+              OneCryptoBin/OneCryptoBinDxe.depex \
+              OneCryptoBin/OneCryptoBinDxe.inf \
+              OneCryptoLoaders/OneCryptoLoaderDxe.efi \
+              OneCryptoLoaders/OneCryptoLoaderDxe.depex \
+              OneCryptoLoaders/OneCryptoLoaderDxe.inf
+          ) | tee "$RUNNER_TEMP/onecrypto-source.sha256"
+          shasum -a 256 "$archive" > "$RUNNER_TEMP/onecrypto-archive.sha256"
+
+      - name: Install the macOS build toolchain
+        run: |
+          brew install acpica dtc llvm@20 lld@20 nasm openssl@3 pkgconf
+          python3 -m venv "$RUNNER_TEMP/edk2-venv"
+          "$RUNNER_TEMP/edk2-venv/bin/python" -m pip install \
+            -r Mu-Silicium/pip-requirements.txt
+          echo "$RUNNER_TEMP/edk2-venv/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm@20)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld@20)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "CPPFLAGS=-I$(brew --prefix openssl@3)/include${CPPFLAGS:+ $CPPFLAGS}" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-L$(brew --prefix openssl@3)/lib${LDFLAGS:+ $LDFLAGS}" >> "$GITHUB_ENV"
+
+      - name: Prepare matching CLANGPDB tools
+        run: |
+          toolchain="$GITHUB_WORKSPACE/edk2-clang-bin"
+          mkdir -p "$toolchain"
+          llvm_bin="$(brew --prefix llvm@20)/bin"
+          lld_bin="$(brew --prefix lld@20)/bin"
+          for name in clang llvm-lib llvm-rc llvm-objcopy llvm-nm; do
+            test -x "$llvm_bin/$name"
+            ln -sf "$llvm_bin/$name" "$toolchain/$name"
+          done
+          linker="$lld_bin/lld-link"
+          test -x "$linker"
+          ln -sf "$linker" "$toolchain/lld-link"
+          for name in clang lld-link llvm-lib llvm-rc llvm-objcopy llvm-nm; do
+            test -x "$toolchain/$name"
+          done
+          "$toolchain/clang" --version | head -n 1
+          "$toolchain/lld-link" --version | head -n 1
+          "$toolchain/llvm-lib" --version | head -n 1
+          "$toolchain/llvm-rc" -? >/dev/null
+          CLANG_BIN="$toolchain" python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path(os.environ["CLANG_BIN"])
+          versions = {}
+          for name in ("clang", "lld-link"):
+              output = subprocess.check_output([root / name, "--version"], text=True)
+              match = re.search(r"\b(\d+\.\d+\.\d+)\b", output)
+              if not match:
+                  raise SystemExit(f"cannot identify {name} version: {output.splitlines()[0]}")
+              versions[name] = match.group(1)
+          if versions["clang"] != versions["lld-link"]:
+              raise SystemExit(f"CLANGPDB needs matching LLVM/LLD: {versions}")
+          print(f"CLANGPDB LLVM/LLD match: {versions['clang']}")
+          PY
+          for name in iasl dtc nasm pkg-config openssl; do
+            command -v "$name"
+          done
+          iasl -v
+          dtc --version
+          nasm -v
+          openssl version
+          echo "CLANG_BIN=$toolchain" >> "$GITHUB_ENV"
+          echo "$toolchain" >> "$GITHUB_PATH"
+
+      - name: Apply the pinned UniXNU integration patch
+        run: |
+          patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-unixnu-integration.patch"
+          git -C Mu-Silicium diff --quiet
+          test -z "$(git -C Mu-Silicium status --porcelain)"
+          # The pinned RuntimeCryptLib.inf uses CRLF in its committed blob.
+          # Match context without treating the checkout's line endings as a patch failure.
+          git -C Mu-Silicium apply --ignore-space-change --unidiff-zero --check "$patch"
+          git -C Mu-Silicium apply --ignore-space-change --unidiff-zero "$patch"
+          grep -q 'RuntimeCryptSecurityCompat.c' \
+            Mu-Silicium/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptLib.inf
+          grep -q 'RuntimeCryptOpCapability.c' \
+            Mu-Silicium/Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptLib.inf
+          git -C Mu-Silicium diff --stat
+          grep -q '.quad _Payload - _Head + FD_SIZE' \
+            Mu-Silicium/BootShim/BootShim.S
+
+          # Keep EDK2 DSC/FDF paths package-relative. The downloaded OneCrypto
+          # files live under RUNNER_TEMP, which EDK2 cannot use as a workspace path.
+          stage="$GITHUB_WORKSPACE/Mu-Silicium/Platforms/Xiaomi/muyuPkg"
+          mkdir -p "$stage/OneCryptoBin" "$stage/OneCryptoLoaders"
+          for file in \
+            OneCryptoBin/OneCryptoBinDxe.efi \
+            OneCryptoBin/OneCryptoBinDxe.depex \
+            OneCryptoBin/OneCryptoBinDxe.inf \
+            OneCryptoLoaders/OneCryptoLoaderDxe.efi \
+            OneCryptoLoaders/OneCryptoLoaderDxe.depex \
+            OneCryptoLoaders/OneCryptoLoaderDxe.inf; do
+            destination="$stage/$file"
+            mkdir -p "$(dirname "$destination")"
+            cp "$ONE_CRYPTO_PATH/$file" "$destination"
+          done
+          (
+            cd "$stage"
+            shasum -a 256 \
+              OneCryptoBin/OneCryptoBinDxe.efi \
+              OneCryptoBin/OneCryptoBinDxe.depex \
+              OneCryptoBin/OneCryptoBinDxe.inf \
+              OneCryptoLoaders/OneCryptoLoaderDxe.efi \
+              OneCryptoLoaders/OneCryptoLoaderDxe.depex \
+              OneCryptoLoaders/OneCryptoLoaderDxe.inf
+          ) | tee "$RUNNER_TEMP/onecrypto-staged.sha256"
+
+          grep -q 'UniXNURamDiskDxe.inf' Mu-Silicium/Platforms/Xiaomi/muyuPkg/Include/DXE.inc
+          grep -q 'DarwinBoot.inf' Mu-Silicium/Platforms/Xiaomi/muyuPkg/Include/DXE.inc
+          source_patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-unixnu-fv-config-fallback.patch"
+          fdf_patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-fv-config-fdf.patch"
+          config="$GITHUB_WORKSPACE/device/firmware/unixnu-diagnostic.toml"
+          test -f "$source_patch"
+          test -f "$fdf_patch"
+          test -f "$config"
+          git -C unixnu apply --check "$source_patch"
+          git -C unixnu apply "$source_patch"
+          git -C unixnu diff --check
+          CONFIG_PATH="$config" python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          path = Path(os.environ["CONFIG_PATH"])
+          config = tomllib.loads(path.read_text(encoding="utf-8"))
+          entries = config.get("entry", [])
+          marker = entries[0] if len(entries) == 1 else {}
+          if config.get("version") != 1 or config.get("boot", {}).get("timeout") != -1:
+              raise SystemExit("diagnostic config must use schema 1 and wait for input")
+          if config.get("boot", {}).get("fallback_timeout") != 86400 or config.get("boot", {}).get("default") != "fv-config-check":
+              raise SystemExit("diagnostic menu safety settings differ")
+          if marker != {"id": "fv-config-check", "title": "M5 FV config read PASS", "type": "action", "action": "exit"}:
+              raise SystemExit("diagnostic FV config must contain exactly one read-only exit marker")
+          print("PASS: diagnostic FV config parses and has one exit action")
+          PY
+          mkdir -p Mu-Silicium/Platforms/Xiaomi/muyuPkg/UniXNUConfig
+          cp "$config" Mu-Silicium/Platforms/Xiaomi/muyuPkg/UniXNUConfig/unixnu.toml
+          git -C Mu-Silicium apply --ignore-space-change --unidiff-zero --check "$fdf_patch"
+          git -C Mu-Silicium apply --ignore-space-change --unidiff-zero "$fdf_patch"
+          grep -q 'FILE FREEFORM = 4D5A8B22-4421-4D8A-9476-AD4E97DF27F1' \
+            Mu-Silicium/Platforms/Xiaomi/muyuPkg/muyu.fdf
+          grep -q 'SECTION RAW = muyuPkg/UniXNUConfig/unixnu.toml' \
+            Mu-Silicium/Platforms/Xiaomi/muyuPkg/muyu.fdf
+          grep -q 'INF UniXNUPkg/Application/UniXNU/UniXNU.inf' \
+            Mu-Silicium/Platforms/Xiaomi/muyuPkg/muyu.fdf
+          grep -q 'INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf' \
+            Mu-Silicium/Platforms/Xiaomi/muyuPkg/muyu.fdf
+          cmp -s "$config" Mu-Silicium/Platforms/Xiaomi/muyuPkg/UniXNUConfig/unixnu.toml
+          tail_patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-unixnu-kernel-tail-probe.patch"
+          test -f "$tail_patch"
+          git -C unixnu apply --check "$tail_patch"
+          git -C unixnu apply "$tail_patch"
+          git -C unixnu diff --check
+          python3 device/scripts/verify-unixnu-handoff-probe.py \
+            unixnu \
+            --json "$RUNNER_TEMP/unixnu-handoff-probe-verification.json"
+          python3 device/scripts/verify-unixnu-handoff-probe.py \
+            unixnu \
+            --json "$RUNNER_TEMP/unixnu-fv-config-verification.json"
+          python3 unixnu/scripts/unixnu/test_boot_template.py
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          dsc = Path("Mu-Silicium/Platforms/Xiaomi/muyuPkg/muyu.dsc")
+          section = None
+          entries = {"libraryclasses": set(), "components": set()}
+          for raw_line in dsc.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if line.startswith("[") and line.endswith("]"):
+                  section = line[1:-1].lower()
+              elif line and not line.startswith("#") and section in entries:
+                  entries[section].add(line)
+
+          expected_libraries = {
+              "CryptoIndicatorRegistrationLib|SecurityPkg/Library/CryptoIndicatorRegistrationLib/CryptoIndicatorRegistrationLibNull.inf",
+              "EcitEncodingLib|SecurityPkg/Library/EcitEncodingLib/EcitEncodingLib.inf",
+              "AuthenticodeLib|SecurityPkg/Library/BaseAuthenticodeLib/BaseAuthenticodeLib.inf",
+              "ImageSecureBootVerificationResultTableLib|SecurityPkg/Library/ImageSecureBootVerificationResultTableLib/ImageSecureBootVerificationResultTableLib.inf",
+              "FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf",
+              "HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf",
+              "UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf",
+          }
+          expected_components = {
+              "UniXNUPkg/Application/UniXNU/UniXNU.inf",
+              "UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf",
+              "UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf",
+              "DarwinBootPkg/Driver/DarwinBoot.inf",
+              "muyuPkg/OneCryptoBin/OneCryptoBinDxe.inf",
+              "muyuPkg/OneCryptoLoaders/OneCryptoLoaderDxe.inf",
+          }
+          missing_libraries = expected_libraries - entries["libraryclasses"]
+          missing_components = expected_components - entries["components"]
+          if missing_libraries or missing_components:
+              raise SystemExit(
+                  f"DSC entries are missing or in the wrong section: "
+                  f"libraries={sorted(missing_libraries)} "
+                  f"components={sorted(missing_components)}"
+              )
+
+          lines = [line.strip() for line in dsc.read_text(encoding="utf-8").splitlines()]
+          marker = "MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf {"
+          matches = [index for index, line in enumerate(lines) if line == marker]
+          if len(matches) != 1:
+              raise SystemExit(
+                  f"expected one SecurityStubDxe override in muyu.dsc, found {len(matches)}"
+              )
+          start = matches[0]
+          depth = 0
+          block = []
+          for line in lines[start:]:
+              block.append(line)
+              depth += line.count("{") - line.count("}")
+              if depth == 0:
+                  break
+          block_text = "\n".join(block)
+          required_security_stub_libraries = {
+              "NULL|SecurityPkg/Library/DxeImageVerificationLib/DxeImageVerificationLib.inf",
+              "BaseCryptLib|CryptoPkg/Library/BaseCryptLibOnOneCrypto/DxeCryptLib.inf",
+          }
+          missing_security_stub_libraries = {
+              entry for entry in required_security_stub_libraries if entry not in block_text
+          }
+          if missing_security_stub_libraries:
+              raise SystemExit(
+                  "SecurityStubDxe override is missing: "
+                  f"{sorted(missing_security_stub_libraries)}"
+              )
+
+          silicium_dsc = Path(
+              "Mu-Silicium/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc"
+          )
+          section = None
+          runtime_entries = set()
+          for raw_line in silicium_dsc.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if line.startswith("[") and line.endswith("]"):
+                  section = line[1:-1].lower()
+              elif (
+                  line
+                  and not line.startswith("#")
+                  and section == "libraryclasses.common.dxe_runtime_driver"
+              ):
+                  runtime_entries.add(line)
+          runtime_crypto = "BaseCryptLib|OpensslPkg/Library/BaseCryptLib/RuntimeCryptLib.inf"
+          if runtime_crypto not in runtime_entries:
+              raise SystemExit("DXE_RUNTIME_DRIVER no longer uses RuntimeCryptLib")
+          if any("OneCrypto" in entry for entry in runtime_entries):
+              raise SystemExit("DXE_RUNTIME_DRIVER must not use OneCrypto")
+          runtime_inf = (
+              Path("Mu-Silicium")
+              / "Silicon/Silicium/OpensslPkg/Library/BaseCryptLib/RuntimeCryptLib.inf"
+          )
+          runtime_source = runtime_inf.with_name("RuntimeCryptOpCapability.c")
+          if not runtime_source.is_file():
+              raise SystemExit("RuntimeCryptOpCapability.c is missing")
+          runtime_inf_text = runtime_inf.read_text(encoding="utf-8")
+          if "RuntimeCryptOpCapability.c" not in runtime_inf_text:
+              raise SystemExit("RuntimeCryptLib does not build RuntimeCryptOpCapability.c")
+          runtime_compat = runtime_inf.with_name("RuntimeCryptSecurityCompat.c")
+          if not runtime_compat.is_file():
+              raise SystemExit("RuntimeCryptSecurityCompat.c is missing")
+          if "RuntimeCryptSecurityCompat.c" not in runtime_inf_text:
+              raise SystemExit(
+                  "RuntimeCryptLib does not build RuntimeCryptSecurityCompat.c"
+              )
+          runtime_compat_text = runtime_compat.read_text(encoding="utf-8")
+          if "ASSERT (FALSE)" in runtime_compat_text:
+              raise SystemExit("RuntimeCryptSecurityCompat.c contains a stub")
+          required_runtime_symbols = {
+              "X509_get_pubkey",
+              "EVP_DigestVerifyInit",
+              "EVP_PKEY_public_check",
+              "WrapPkcs7Data",
+              "PKCS7_get_signer_info",
+          }
+          missing_runtime_symbols = {
+              symbol
+              for symbol in required_runtime_symbols
+              if symbol not in runtime_compat_text
+          }
+          if missing_runtime_symbols:
+              raise SystemExit(
+                  "RuntimeCryptSecurityCompat.c is missing required calls: "
+                  f"{sorted(missing_runtime_symbols)}"
+              )
+
+          apriori = Path("Mu-Silicium/Platforms/Xiaomi/muyuPkg/Include/APRIORI.inc")
+          apriori_entries = [
+              line.strip()[4:]
+              for line in apriori.read_text(encoding="utf-8").splitlines()
+              if line.strip().startswith("INF ")
+          ]
+          ordered_apriori = [
+              "muyuPkg/OneCryptoBin/OneCryptoBinDxe.inf",
+              "muyuPkg/OneCryptoLoaders/OneCryptoLoaderDxe.inf",
+              "MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf",
+          ]
+          indexes = []
+          for entry in ordered_apriori:
+              if entry not in apriori_entries:
+                  raise SystemExit(f"APRIORI entry is missing: {entry}")
+              indexes.append(apriori_entries.index(entry))
+          if indexes != sorted(indexes):
+              raise SystemExit(
+                  "OneCrypto Bin and Loader must precede SecurityStubDxe in APRIORI"
+              )
+
+          fdf = Path("Mu-Silicium/Platforms/Xiaomi/muyuPkg/muyu.fdf")
+          fdf_text = fdf.read_text(encoding="utf-8")
+          for entry in ordered_apriori[:2]:
+              if f"INF {entry}" not in fdf_text:
+                  raise SystemExit(f"FDF entry is missing: {entry}")
+
+          platform = Path("Mu-Silicium/Platforms/Xiaomi")
+          source = Path(os.environ["ONE_CRYPTO_PATH"])
+          installed_files = {
+              "muyuPkg/OneCryptoBin/OneCryptoBinDxe.efi",
+              "muyuPkg/OneCryptoBin/OneCryptoBinDxe.depex",
+              "muyuPkg/OneCryptoBin/OneCryptoBinDxe.inf",
+              "muyuPkg/OneCryptoLoaders/OneCryptoLoaderDxe.efi",
+              "muyuPkg/OneCryptoLoaders/OneCryptoLoaderDxe.depex",
+              "muyuPkg/OneCryptoLoaders/OneCryptoLoaderDxe.inf",
+          }
+          missing_files = [
+              entry for entry in installed_files if not (platform / entry).is_file()
+          ]
+          if missing_files:
+              raise SystemExit(f"OneCrypto package files are missing: {sorted(missing_files)}")
+          for entry in installed_files:
+              if (source / entry.removeprefix("muyuPkg/")).read_bytes() != (
+                  platform / entry
+              ).read_bytes():
+                  raise SystemExit(f"Staged OneCrypto file differs from package: {entry}")
+          if "$(ONE_CRYPTO_PATH)" in dsc.read_text(encoding="utf-8"):
+              raise SystemExit("muyu.dsc must not reference ONE_CRYPTO_PATH")
+          if "$(ONE_CRYPTO_PATH)" in apriori.read_text(encoding="utf-8"):
+              raise SystemExit("APRIORI.inc must not reference ONE_CRYPTO_PATH")
+          if "$(ONE_CRYPTO_PATH)" in fdf_text:
+              raise SystemExit("muyu.fdf must not reference ONE_CRYPTO_PATH")
+          PY
+
+      - name: Reserve the Adreno GMU pool
+        run: |
+          patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-gpu-gmu-pool.patch"
+          test -f "$patch"
+          git -C Mu-Silicium apply \
+            --ignore-space-change --unidiff-zero --check "$patch"
+          git -C Mu-Silicium apply \
+            --ignore-space-change --unidiff-zero "$patch"
+          grep -q '"GMU Pool"' \
+            Mu-Silicium/Platforms/Xiaomi/muyuPkg/Library/MemoryMapLib/MemoryMapLib.c
+          git -C Mu-Silicium -c core.whitespace=cr-at-eol diff --check
+
+      - name: Apply and verify direct BDS UniXNU start
+        run: |
+          patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-bds-direct-unixnu-start.patch"
+          test -f "$patch"
+          git -C Mu-Silicium apply \
+            --ignore-space-change --unidiff-zero --check "$patch"
+          git -C Mu-Silicium apply \
+            --ignore-space-change --unidiff-zero "$patch"
+          git -C Mu-Silicium -c core.whitespace=cr-at-eol diff --check
+          python3 device/scripts/verify-bds-direct-unixnu-start.py \
+            Mu-Silicium \
+            --json "$RUNNER_TEMP/bds-direct-unixnu-start-verification.json"
+
+      - name: Apply and verify SEC entry argument handoff
+        run: |
+          patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-sec-entry-arg.patch"
+          test -f "$patch"
+          git -C Mu-Silicium apply \
+            --ignore-space-change --unidiff-zero --check "$patch"
+          git -C Mu-Silicium apply \
+            --ignore-space-change --unidiff-zero "$patch"
+          git -C Mu-Silicium -c core.whitespace=cr-at-eol diff --check
+          python3 device/scripts/verify-mu-sec-entry-arg.py \
+            Mu-Silicium \
+            --json "$RUNNER_TEMP/mu-sec-entry-arg-verification.json"
+
+      - name: Preserve the ABL boot inputs before SEC allocations
+        run: |
+          patch="$GITHUB_WORKSPACE/device/patches/uefi/muyu-reserve-abl-boot-memory.patch"
+          git -C Mu-Silicium apply --ignore-space-change --check "$patch"
+          git -C Mu-Silicium apply --ignore-space-change "$patch"
+          git -C Mu-Silicium -c core.whitespace=cr-at-eol diff --check
+
+      - name: Configure muyu
+        working-directory: unixnu
+        run: |
+          ./unixnu defconfig muyu-userland_defconfig -D "$GITHUB_WORKSPACE/device"
+
+      - name: Build the firmware volume
+        id: firmware
+        working-directory: unixnu
+        run: |
+          set -o pipefail
+          ./unixnu build firmware \
+            -D "$GITHUB_WORKSPACE/device" \
+            --uefi "$GITHUB_WORKSPACE/Mu-Silicium" \
+            --edk2 "$GITHUB_WORKSPACE/Mu-Silicium/Mu_Basecore" \
+            --clang-bin "$CLANG_BIN" \
+            --local-module "refer:edk2=$GITHUB_WORKSPACE/Mu-Silicium/Mu_Basecore" \
+            --skip-preflight \
+            -j 4 2>&1 | tee "$RUNNER_TEMP/firmware-build.log"
+          test -f "$GITHUB_WORKSPACE/Mu-Silicium/Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+
+      - name: Verify the resolved SoC checkout
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          ./unixnu status --json -D "$GITHUB_WORKSPACE/device" \
+            > "$RUNNER_TEMP/source-status.json"
+          python3 - "$RUNNER_TEMP/source-status.json" \
+            "${{ steps.soc-pin.outputs.soc_sha }}" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected = sys.argv[2]
+          modules = [
+              entry
+              for entry in report.get("modules", [])
+              if entry.get("kind") == "soc" and entry.get("name") == "sm7675"
+          ]
+          if len(modules) != 1:
+              raise SystemExit(
+                  f"expected one resolved sm7675 SoC module, found {len(modules)}"
+              )
+          module = modules[0]
+          if module.get("origin") != "git":
+              raise SystemExit(
+                  f"sm7675 did not resolve from feeds.toml: {module.get('origin')}"
+              )
+          if module.get("pin") != expected or module.get("revision") != expected:
+              raise SystemExit(
+                  "resolved sm7675 revision differs from feeds.toml: "
+                  f"pin={module.get('pin')} revision={module.get('revision')} "
+                  f"expected={expected}"
+              )
+          path = Path(module["path"])
+          if not path.is_dir():
+              raise SystemExit(f"resolved sm7675 checkout is missing: {path}")
+          head = subprocess.check_output(
+              ["git", "-C", str(path), "rev-parse", "HEAD"], text=True
+          ).strip()
+          if head != expected:
+              raise SystemExit(
+                  f"resolved sm7675 checkout HEAD is {head}, expected {expected}"
+              )
+          print(
+              f"PASS: sm7675 source {head} at {path} came from feeds.toml"
+          )
+          PY
+          echo "SOC_SHA=${{ steps.soc-pin.outputs.soc_sha }}" >> "$GITHUB_ENV"
+
+      - name: Verify the FD and required FVMAIN modules
+        id: verify
+        run: |
+          fd="$GITHUB_WORKSPACE/Mu-Silicium/Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          python3 device/scripts/verify-firmware-fd.py \
+            "$fd" \
+            --fv-config "$GITHUB_WORKSPACE/device/firmware/unixnu-diagnostic.toml" \
+            --output "$RUNNER_TEMP/firmware-verification.json"
+          test "$(stat -f '%z' "$fd")" = "$FD_SIZE"
+          test "$(od -An -tx1 -j40 -N4 "$fd" | tr -d ' \n')" = "5f465648"
+
+      - name: Pack and verify the UEFI boot image
+        id: bootimg
+        working-directory: unixnu
+        run: |
+          set -euo pipefail
+          fd="$GITHUB_WORKSPACE/Mu-Silicium/Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          out="$RUNNER_TEMP/m4-boot/mu-muyu-uefi-boot.img"
+          dtb="$GITHUB_WORKSPACE/Mu-Silicium/Resources/DTBs/muyu.dtb"
+          mkdir -p "$RUNNER_TEMP/m4-boot"
+          test -f "$fd"
+          test -f "$dtb"
+          bootimg_log="$RUNNER_TEMP/m4-boot/bootimg.log"
+          if ! ./unixnu bootimg \
+            -D "$GITHUB_WORKSPACE/device" \
+            --uefi "$GITHUB_WORKSPACE/Mu-Silicium" \
+            --fd "$fd" \
+            --dtb "$dtb" \
+            --ramdisk none \
+            -o "$out" 2>&1 | tee "$bootimg_log"; then
+            rc="${PIPESTATUS[0]}"
+            echo "::error::unixnu bootimg failed with status $rc"
+            while IFS= read -r line; do
+              echo "::error::bootimg: $line"
+            done < "$bootimg_log"
+            exit "$rc"
+          fi
+          test -f "$RUNNER_TEMP/m4-boot/boot.json"
+          python3 "$GITHUB_WORKSPACE/device/scripts/verify-m5-boot-fdt.py" \
+            --boot "$out" \
+            --initrd-start 0x1000000 \
+            --initrd-end 0x6e00000 \
+            --tail-probe-id M5TAIL-PROBE-20261204 \
+            --json "$RUNNER_TEMP/m4-boot/boot-fdt-tail-verification.json"
+          verify_log="$RUNNER_TEMP/m4-boot/bootimg-verify.log"
+          set +e
+          python3 - "$out" "$RUNNER_TEMP/m4-boot/boot.json" "$fd" <<'PY'
+          import hashlib
+          import json
+          import struct
+          import sys
+          import zlib
+          from pathlib import Path
+
+          page_size = 4096
+          expected_header_size = 1584
+          expected_signature_size = 4096
+
+          image_path, report_path, fd_path = map(Path, sys.argv[1:])
+          image = image_path.read_bytes()
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          firmware = fd_path.read_bytes()
+
+          if image[:8] != b"ANDROID!":
+              raise SystemExit("boot image magic is missing")
+          kernel_size, ramdisk_size, _, header_size = struct.unpack_from(
+              "<4I", image, 8
+          )
+          header_version, = struct.unpack_from("<I", image, 40)
+          signature_size, = struct.unpack_from("<I", image, 1580)
+          if header_size != expected_header_size or header_version != 4:
+              raise SystemExit(
+                  f"unexpected boot image geometry: header_size={header_size} "
+                  f"header_version={header_version}"
+              )
+          if signature_size != expected_signature_size:
+              raise SystemExit(
+                  f"unexpected boot image signature size: {signature_size}"
+              )
+
+          kernel_start = (
+              (header_size + page_size - 1) // page_size
+          ) * page_size
+          kernel_end = kernel_start + kernel_size
+          ramdisk_start = (
+              (kernel_end + page_size - 1) // page_size
+          ) * page_size
+          if kernel_start != page_size:
+              raise SystemExit(f"unexpected boot image kernel offset: {kernel_start}")
+          if kernel_size == 0 or kernel_end > len(image):
+              raise SystemExit(
+                  f"invalid boot image kernel span: {kernel_start}:{kernel_end}"
+              )
+          if ramdisk_size != 0:
+              raise SystemExit(
+                  f"unexpected boot image ramdisk size: {ramdisk_size}"
+              )
+          expected_image_size = ramdisk_start + signature_size
+          if len(image) != expected_image_size:
+              raise SystemExit(
+                  f"unexpected boot image size: {len(image)} != {expected_image_size}"
+              )
+          if image[kernel_end:ramdisk_start] != bytes(ramdisk_start - kernel_end):
+              raise SystemExit("boot image kernel padding is not zero-filled")
+          if image[ramdisk_start:] != bytes(signature_size):
+              raise SystemExit("unsigned v4 boot image signature area is not zero-filled")
+
+          kernel = image[kernel_start:kernel_end]
+          unpacker = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          combined = unpacker.decompress(kernel)
+          combined += unpacker.flush()
+          if not unpacker.eof:
+              raise SystemExit("boot image gzip stream is truncated")
+          if not combined:
+              raise SystemExit("boot image kernel field decompressed to empty")
+          tree = unpacker.unused_data
+          if len(tree) < 8 or tree[:4] != b"\xd0\x0d\xfe\xed":
+              raise SystemExit("boot image kernel field has no appended FDT")
+          fdt_size, = struct.unpack_from(">I", tree, 4)
+          if fdt_size < 40 or fdt_size > len(tree):
+              raise SystemExit(
+                  f"appended FDT length is {fdt_size}, suffix is {len(tree)} bytes"
+              )
+          tail = tree[fdt_size:]
+          expected_tail = (
+              b"M5TAIL01" + struct.pack("<II", 32, 1) + b"M5HEAD01" + b"M5END001"
+          )
+          if tail != expected_tail:
+              raise SystemExit("kernel field tail record, padding or length differs")
+          tree = tree[:fdt_size]
+          if b"M5TAIL-PROBE-20261204\0" not in tree:
+              raise SystemExit("appended FDT is missing the selected tail-probe identity")
+
+          def sha256(data):
+              return hashlib.sha256(data).hexdigest()
+
+          if report.get("header_version") != 4:
+              raise SystemExit("boot.json does not describe a v4 boot image")
+          if report.get("ramdisk_bytes") != 0:
+              raise SystemExit("boot.json does not describe an empty ramdisk")
+          if report.get("image_bytes") != len(image):
+              raise SystemExit("boot.json image size does not match the image")
+          if report.get("image_sha256") != sha256(image):
+              raise SystemExit("boot.json image hash does not match the image")
+          if report.get("kernel_sha256") != sha256(kernel):
+              raise SystemExit("boot.json kernel hash does not match the image")
+          if report.get("dtb_sha256") != sha256(tree):
+              raise SystemExit("boot.json DTB hash does not match the appended FDT")
+          if report.get("kernel_tail_probe_bytes") != len(tail):
+              raise SystemExit("boot.json kernel-tail byte count differs")
+          if report.get("kernel_tail_probe_sha256") != sha256(tail):
+              raise SystemExit("boot.json kernel-tail hash differs")
+          if report.get("fd_sha256") != sha256(firmware):
+              raise SystemExit("boot.json FD hash does not match the firmware volume")
+          if report.get("selected_fd_sha256") != sha256(firmware):
+              raise SystemExit("boot.json selected FD hash does not match the firmware volume")
+          shim_bytes = report.get("shim_bytes")
+          if not isinstance(shim_bytes, int) or shim_bytes <= 0:
+              raise SystemExit(f"invalid boot.json shim size: {shim_bytes!r}")
+          if len(combined) != shim_bytes + len(firmware):
+              raise SystemExit(
+                  f"BootShim and FD size is {len(combined)}, "
+                  f"expected {shim_bytes + len(firmware)}"
+              )
+          if combined[-len(firmware):] != firmware:
+              raise SystemExit("decompressed boot payload does not contain the built FD")
+          if report.get("hardware_tested") is not False:
+              raise SystemExit("boot.json must keep hardware_tested=false")
+
+          print(
+              f"PASS: Android boot image v4 has {kernel_size}-byte gzip field, "
+              f"{shim_bytes}-byte BootShim, {len(firmware)}-byte FD, "
+              f"and a {len(tree)}-byte appended FDT"
+          )
+          PY
+          parser_rc="${PIPESTATUS[0]}"
+          set -e
+          if test "$parser_rc" -ne 0; then
+            echo "::error::boot image verifier failed with status $parser_rc"
+            while IFS= read -r line; do
+              echo "::error::boot verify: $line"
+            done < "$verify_log"
+            python3 - "$RUNNER_TEMP/m4-boot/boot.json" <<'PY'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          for key in (
+              "header_version", "ramdisk_bytes", "image_bytes", "image_sha256",
+              "kernel_sha256", "dtb_sha256", "fd_sha256",
+              "selected_fd_sha256", "shim_bytes", "hardware_tested",
+          ):
+              print(f"::error::boot.json {key}={report.get(key)!r}")
+          PY
+            od -An -tx1 -N96 "$out" > "$RUNNER_TEMP/m4-boot/header.txt"
+            while IFS= read -r line; do
+              echo "::error::boot header: $line"
+            done < "$RUNNER_TEMP/m4-boot/header.txt"
+            exit "$parser_rc"
+          fi
+
+      - name: Collect verified firmware artifacts and provenance
+        id: collect
+        if: success()
+        run: |
+          set -euo pipefail
+
+          require_file() {
+            test -f "$1" || {
+              echo "::error::missing required artifact input: $1" >&2
+              exit 1
+            }
+          }
+
+          run_id="m4-firmware-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          artifact="$GITHUB_WORKSPACE/artifacts/$run_id"
+          artifact_fd="$artifact/SILICIUM_UEFI.fd"
+          artifact_report="$artifact/firmware-verification.json"
+          artifact_boot="$artifact/boot/mu-muyu-uefi-boot.img"
+          artifact_boot_report="$artifact/boot/boot.json"
+          artifact_dtb="$artifact/inputs/muyu.dtb"
+          artifact_firmware_config="$artifact/inputs/muyu.toml"
+          source_fd="$GITHUB_WORKSPACE/Mu-Silicium/Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          source_report="$RUNNER_TEMP/firmware-verification.json"
+          source_boot="$RUNNER_TEMP/m4-boot/mu-muyu-uefi-boot.img"
+          source_boot_report="$RUNNER_TEMP/m4-boot/boot.json"
+          source_dtb="$GITHUB_WORKSPACE/Mu-Silicium/Resources/DTBs/muyu.dtb"
+          source_firmware_config="$GITHUB_WORKSPACE/Mu-Silicium/Resources/Configs/muyu.toml"
+          source_tail_report="$RUNNER_TEMP/m4-boot/boot-fdt-tail-verification.json"
+          require_file "$source_fd"
+          require_file "$source_report"
+          require_file "$source_boot"
+          require_file "$source_boot_report"
+          require_file "$source_dtb"
+          require_file "$source_firmware_config"
+          require_file "$source_tail_report"
+          require_file "$RUNNER_TEMP/submodules.txt"
+          require_file "$RUNNER_TEMP/onecrypto-archive.sha256"
+          require_file "$RUNNER_TEMP/onecrypto-source.sha256"
+          require_file "$RUNNER_TEMP/onecrypto-staged.sha256"
+          require_file "$RUNNER_TEMP/source-status.json"
+          require_file "$RUNNER_TEMP/unixnu-handoff-probe-verification.json"
+          require_file "$RUNNER_TEMP/unixnu-fv-config-verification.json"
+          require_file "$RUNNER_TEMP/darwinboot-stage-probe-verification.json"
+          require_file "$RUNNER_TEMP/bds-direct-unixnu-start-verification.json"
+          require_file "$RUNNER_TEMP/mu-sec-entry-arg-verification.json"
+
+          mkdir -p "$artifact/logs" "$artifact/boot" "$artifact/inputs"
+          for pair in \
+            "$source_fd|$artifact_fd" \
+            "$source_report|$artifact_report" \
+            "$source_boot|$artifact_boot" \
+            "$source_boot_report|$artifact_boot_report" \
+            "$source_dtb|$artifact_dtb" \
+            "$source_firmware_config|$artifact_firmware_config" \
+            "$source_tail_report|$artifact/boot/boot-fdt-tail-verification.json" \
+            "$RUNNER_TEMP/source-status.json|$artifact/source-status.json" \
+            "$RUNNER_TEMP/submodules.txt|$artifact/submodules.txt" \
+            "$RUNNER_TEMP/unixnu-fv-config-verification.json|$artifact/unixnu-fv-config-verification.json" \
+            "$RUNNER_TEMP/onecrypto-archive.sha256|$artifact/onecrypto-archive.sha256" \
+            "$RUNNER_TEMP/onecrypto-source.sha256|$artifact/onecrypto-source.sha256" \
+            "$RUNNER_TEMP/onecrypto-staged.sha256|$artifact/onecrypto-staged.sha256" \
+            "$RUNNER_TEMP/unixnu-handoff-probe-verification.json|$artifact/unixnu-handoff-probe-verification.json" \
+            "$RUNNER_TEMP/darwinboot-stage-probe-verification.json|$artifact/darwinboot-stage-probe-verification.json" \
+            "$RUNNER_TEMP/bds-direct-unixnu-start-verification.json|$artifact/bds-direct-unixnu-start-verification.json" \
+            "$RUNNER_TEMP/mu-sec-entry-arg-verification.json|$artifact/mu-sec-entry-arg-verification.json"; do
+            source="${pair%%|*}"
+            destination="${pair#*|}"
+            mkdir -p "$(dirname "$destination")"
+            cp "$source" "$destination"
+          done
+
+          expected_fd_sha="$(
+            python3 -c '
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert report.get("valid") is True
+          assert report.get("hardware_tested") is False
+          assert report.get("m4_status") == "BLOCKED"
+          print(report["sha256"])
+          ' "$artifact_report"
+          )"
+          actual_fd_sha="$(shasum -a 256 "$artifact_fd" | awk '{print $1}')"
+          if test "$actual_fd_sha" != "$expected_fd_sha"; then
+            echo "::error::verification report FD SHA-256 does not match the copied FD" >&2
+            echo "expected=$expected_fd_sha actual=$actual_fd_sha" >&2
+            exit 1
+          fi
+          report_sha="$(shasum -a 256 "$artifact_report" | awk '{print $1}')"
+          boot_report_fd_sha="$(
+            python3 -c '
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert report.get("fd_sha256") == sys.argv[2]
+          assert report.get("hardware_tested") is False
+          print(report["fd_sha256"])
+          ' "$artifact_boot_report" "$actual_fd_sha"
+          )"
+          test "$boot_report_fd_sha" = "$actual_fd_sha"
+          actual_boot_sha="$(shasum -a 256 "$artifact_boot" | awk '{print $1}')"
+          boot_report_sha="$(
+            python3 -c '
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(report["image_sha256"])
+          ' "$artifact_boot_report"
+          )"
+          if test "$boot_report_sha" != "$actual_boot_sha"; then
+            echo "::error::boot.json hash does not match the copied boot image" >&2
+            exit 1
+          fi
+
+          find unixnu/out -path '*/logs/*.log' -type f -print0 \
+            > "$RUNNER_TEMP/firmware-logs.list"
+          while IFS= read -r -d '' log; do
+            relative="${log#unixnu/out/}"
+            destination="$artifact/logs/$relative"
+            mkdir -p "$(dirname "$destination")"
+            cp "$log" "$destination"
+          done < "$RUNNER_TEMP/firmware-logs.list"
+
+          git -C unixnu status --porcelain=v1 > "$artifact/unixnu-status.txt"
+          git -C unixnu diff --binary > "$artifact/unixnu.diff"
+          git -C unixnu submodule status --recursive > "$artifact/unixnu-submodules.txt"
+          git -C unixnu/drivers/DarwinBoot status --porcelain=v1 \
+            > "$artifact/darwinboot-status.txt"
+          git -C unixnu/drivers/DarwinBoot diff --binary \
+            > "$artifact/darwinboot.diff"
+          git -C Mu-Silicium status --porcelain=v1 > "$artifact/mu-silicium-status.txt"
+          git -C Mu-Silicium diff --binary > "$artifact/mu-silicium.diff"
+          git -C device status --porcelain=v1 > "$artifact/device-status.txt"
+          git -C device diff --binary > "$artifact/device.diff"
+
+          {
+            echo "runner_os=${ImageOS:-unknown}"
+            echo "runner_image=${ImageVersion:-unknown}"
+            echo "kernel=$(uname -srm)"
+            sw_vers
+            xcodebuild -version
+            echo "python=$(python3 --version 2>&1)"
+            echo "git=$(git --version)"
+            echo "clang=$("$CLANG_BIN/clang" --version | head -n 1)"
+            echo "lld_link=$("$CLANG_BIN/lld-link" --version | head -n 1)"
+          } > "$artifact/toolchain-versions.txt"
+
+          {
+            echo "workflow_repository=${GITHUB_REPOSITORY}"
+            echo "workflow_sha=${GITHUB_SHA}"
+            echo "workflow_ref=${GITHUB_WORKFLOW_REF}"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "run_attempt=${GITHUB_RUN_ATTEMPT}"
+            echo "unixnu_repository=${UNIXNU_REPOSITORY}"
+            echo "unixnu_sha=$(git -C unixnu rev-parse --verify HEAD)"
+            echo "mu_silicium_repository=${MU_SILICIUM_REPOSITORY}"
+            echo "mu_silicium_sha=$(git -C Mu-Silicium rev-parse --verify HEAD)"
+            echo "mu_basecore_sha=$(git -C Mu-Silicium/Mu_Basecore rev-parse --verify HEAD)"
+            echo "darwinboot_sha=$(git -C unixnu/drivers/DarwinBoot rev-parse --verify HEAD)"
+            echo "soc_sha=${SOC_SHA}"
+            echo "soc_source=feeds.toml"
+            echo "source_status_sha256=$(shasum -a 256 "$artifact/source-status.json" | awk '{print $1}')"
+            echo "onecrypto_release=v1.2.0-OneCrypto"
+            echo "onecrypto_url=${ONECRYPTO_URL}"
+            echo "onecrypto_archive_sha256=${ONECRYPTO_SHA256}"
+            echo "onecrypto_flavor=DEBUG/AARCH64"
+            echo "onecrypto_bin_guid=A7D8A8E6-2B1C-4D5F-9E3A-1C8F6B2D4E5A"
+            echo "onecrypto_loader_guid=4F25834D-11D0-4A8F-9860-72B303B9F242"
+            echo "device_sha=${GITHUB_SHA}"
+            echo "integration_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-unixnu-integration.patch | awk '{print $1}')"
+            echo "handoff_probe_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-unixnu-handoff-probe.patch | awk '{print $1}')"
+            echo "fv_config_source_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-unixnu-fv-config-fallback.patch | awk '{print $1}')"
+            echo "kernel_tail_source_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-unixnu-kernel-tail-probe.patch | awk '{print $1}')"
+            echo "kernel_tail_probe_id=M5TAIL-PROBE-20261204"
+            echo "kernel_tail_probe_status=offline_verified"
+            echo "kernel_tail_probe_report_sha256=$(shasum -a 256 "$artifact/boot/boot-fdt-tail-verification.json" | awk '{print $1}')"
+            echo "fv_config_fdf_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-fv-config-fdf.patch | awk '{print $1}')"
+            echo "fv_diagnostic_config_sha256=$(shasum -a 256 device/firmware/unixnu-diagnostic.toml | awk '{print $1}')"
+            echo "stage_probe_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-darwinboot-stage-probe.patch | awk '{print $1}')"
+            echo "staged_fileset_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-darwinboot-staged-fileset.patch | awk '{print $1}')"
+            echo "bds_direct_start_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-bds-direct-unixnu-start.patch | awk '{print $1}')"
+            echo "sec_entry_arg_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-sec-entry-arg.patch | awk '{print $1}')"
+            echo "abl_boot_memory_patch_sha256=$(shasum -a 256 device/patches/uefi/muyu-reserve-abl-boot-memory.patch | awk '{print $1}')"
+            echo "unixnu_diff_sha256=$(shasum -a 256 "$artifact/unixnu.diff" | awk '{print $1}')"
+            echo "darwinboot_diff_sha256=$(shasum -a 256 "$artifact/darwinboot.diff" | awk '{print $1}')"
+            echo "mu_silicium_diff_sha256=$(shasum -a 256 "$artifact/mu-silicium.diff" | awk '{print $1}')"
+            echo "device_diff_sha256=$(shasum -a 256 "$artifact/device.diff" | awk '{print $1}')"
+            echo "handoff_probe_status=offline_verified"
+            echo "handoff_probe_count=4"
+            echo "handoff_probe_labels=application_entry,boot_entry,loader_protocol,before_loader_boot"
+            echo "payload_probe_status=offline_verified"
+            echo "payload_probe_count=5"
+            echo "payload_probe_labels=sec_entry_hob,firmware_fdt,initrd_range,ramdisk_blockio,ramdisk_simplefs"
+            echo "payload_probe_location=bottom_edge"
+            echo "payload_probe_settle_microseconds=8000000"
+            echo "config_probe_status=offline_verified"
+            echo "config_probe_count=10"
+            echo "config_probe_labels=config_start,simplefs_enumeration,ramdisk_volume,simplefs_protocol,open_volume,open_config,get_info,read_config,toml_parse,boot_entries"
+            echo "config_probe_location=below_top_handoff_row"
+            echo "config_probe_settle_microseconds=250000"
+            echo "fv_config_source_status=offline_verified"
+            echo "fv_config_source_verification_sha256=$(shasum -a 256 "$artifact/unixnu-fv-config-verification.json" | awk '{print $1}')"
+            echo "fv_config_read_file_type=FREEFORM"
+            echo "fv_config_read_section_type=RAW"
+            echo "bds_direct_start_status=offline_verified"
+            echo "bds_direct_start_application_guid=9B665204-A133-47A2-9396-9E2B370A4E25"
+            echo "bds_direct_start_progress_count=6"
+            echo "bds_direct_start_progress_location=left_edge"
+            echo "bds_direct_start_progress_colours=yellow,orange,blue,cyan,magenta,white"
+            echo "unixnu_entry_stage1_settle_microseconds=5000000"
+            echo "stage_probe_status=offline_verified"
+            echo "stage_probe_count=4"
+            echo "sec_entry_arg_status=offline_verified"
+            echo "sec_entry_arg_guid=DAEE82E6-8090-4E72-BFB9-78C13CD4E359"
+            echo "sec_entry_arg_handoff=boot_shim_x0_to_sec_x19_to_guid_hob"
+            echo "fd_expected_base=0xa7100000"
+            echo "fd_expected_size=0x300000"
+            echo "fd_sha256=$actual_fd_sha"
+            echo "verification_report_sha256=$report_sha"
+            echo "firmware_verification=offline_pass"
+            echo "firmware_config_sha256=$(shasum -a 256 "$artifact_firmware_config" | awk '{print $1}')"
+            echo "firmware_dtb_sha256=$(shasum -a 256 "$artifact_dtb" | awk '{print $1}')"
+            echo "boot_image=mu-muyu-uefi-boot.img"
+            echo "boot_image_bytes=$(stat -f '%z' "$artifact_boot")"
+            echo "boot_image_sha256=$(shasum -a 256 "$artifact_boot" | awk '{print $1}')"
+            echo "boot_report_sha256=$(shasum -a 256 "$artifact_boot_report" | awk '{print $1}')"
+            echo "boot_image_status=offline_verified"
+            echo "m4_status=BLOCKED"
+            echo "hardware_tested=false"
+          } > "$artifact/provenance.txt"
+
+          (
+            cd "$artifact"
+            shasum -a 256 SILICIUM_UEFI.fd > SILICIUM_UEFI.fd.sha256
+            find . -type f ! -name SHA256SUMS.txt -print | LC_ALL=C sort |
+              while IFS= read -r file; do
+                shasum -a 256 "$file"
+              done > SHA256SUMS.txt
+          )
+          find "$artifact" -type f -print | sort
+
+      - name: Upload the verified firmware artifact
+        id: upload
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: muyu-uefi-fd-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload firmware build diagnostics
+        if: failure() && steps.firmware.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: firmware-build-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/firmware-build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summarize the firmware result
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## muyu UEFI firmware"
+            echo
+            echo "- UniXNU: \`$UNIXNU_SHA\`"
+            echo "- Mu-Silicium: \`$MU_SILICIUM_SHA\`"
+            echo "- Mu_Basecore: \`$MU_BASECORE_SHA\`"
+            echo "- SoC: \`${SOC_SHA:-unresolved}\`"
+            echo "- OneCrypto: \`v1.2.0-OneCrypto\`"
+            echo "- Firmware build: \`${{ steps.firmware.outcome }}\`"
+            echo "- FD verification: \`${{ steps.verify.outcome }}\`"
+            echo "- UEFI boot image: \`${{ steps.bootimg.outcome }}\`"
+            echo "- Artifact collection: \`${{ steps.collect.outcome }}\`"
+            echo "- Artifact upload: \`${{ steps.upload.outcome }}\`"
+            if test -n "${{ steps.upload.outputs.artifact-digest }}"; then
+              echo "- Artifact digest: \`${{ steps.upload.outputs.artifact-digest }}\`"
+            fi
+            if test -n "${{ steps.upload.outputs.artifact-url }}"; then
+              echo "- Artifact URL: ${{ steps.upload.outputs.artifact-url }}"
+            fi
+            echo
+            if test -f "$RUNNER_TEMP/firmware-verification.json"; then
+              python3 - "$RUNNER_TEMP/firmware-verification.json" <<'PY'
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"- FD: `{report['bytes']}` bytes")
+          print(f"- SHA-256: `{report['sha256']}`")
+          print(f"- FVMAIN expanded bytes: `{report['compressed_fvmain']['expanded_bytes']}`")
+          for name, item in report["required_modules"].items():
+              print(f"- {name}: `{item['guid']}` present={item['present']}")
+          PY
+            else
+              echo "- Verification report: unavailable"
+            fi
+            if test -f "$RUNNER_TEMP/m4-boot/boot.json"; then
+              python3 - "$RUNNER_TEMP/m4-boot/boot.json" <<'PY'
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"- Boot image: `{report['image_bytes']}` bytes")
+          print(f"- Boot image SHA-256: `{report['image_sha256']}`")
+          print(f"- Boot image header: v{report['header_version']}")
+          print(f"- BootShim bytes: `{report['shim_bytes']}`")
+          print(f"- Boot image ramdisk bytes: `{report['ramdisk_bytes']}`")
+          print(f"- Appended DTB SHA-256: `{report['dtb_sha256']}`")
+          PY
+            else
+              echo "- Boot image report: unavailable"
+            fi
+            if test -f "$RUNNER_TEMP/darwinboot-stage-probe-verification.json"; then
+              python3 - "$RUNNER_TEMP/darwinboot-stage-probe-verification.json" <<'PY'
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(
+              f"- DarwinBoot stage probe: `{report['status']}` "
+              f"({report['stage_count']} checkpoints)"
+          )
+          print(f"- Stage-probe driver SHA-256: `{report['driver_sha256']}`")
+          PY
+            else
+              echo "- DarwinBoot stage probe: unavailable"
+            fi
+            if test -f "$RUNNER_TEMP/unixnu-handoff-probe-verification.json"; then
+              python3 - "$RUNNER_TEMP/unixnu-handoff-probe-verification.json" <<'PY'
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(
+              f"- UniXNU handoff probe: `{report['status']}` "
+              f"({report['stage_count']} checkpoints)"
+          )
+          payload_probe = report["payload_probe"]
+          print(
+              f"- Payload-chain probe: `{payload_probe['stage_count']}` "
+              "bottom-edge checkpoints"
+          )
+          config_probe = report["config_probe"]
+          print(
+              f"- Configuration-read probe: `{config_probe['stage_count']}` "
+              "checkpoints below the top handoff row"
+          )
+          print(
+              "- Handoff-probe source SHA-256: "
+              f"`{report['files']['probe']['sha256']}`"
+          )
+          PY
+            else
+              echo "- UniXNU handoff probe: unavailable"
+            fi
+            if test -f "$RUNNER_TEMP/bds-direct-unixnu-start-verification.json"; then
+              python3 - "$RUNNER_TEMP/bds-direct-unixnu-start-verification.json" <<'PY'
+          import json
+          import sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"- BDS direct UniXNU start: `{report['status']}`")
+          print(f"- Direct-start mechanism: `{report['mechanism']}`")
+          print(
+              "- BDS progress blocks: "
+              f"`{len(report['bds_progress_blocks'])}` on the left edge"
+          )
+          print(
+              "- BDS boot-manager source SHA-256: "
+              f"`{report['files']['boot_manager']['sha256']}`"
+          )
+          PY
+            else
+              echo "- BDS direct UniXNU start: unavailable"
+            fi
+            if test "${{ steps.firmware.outcome }}" = failure && \
+               test -f "$RUNNER_TEMP/firmware-build.log"; then
+              echo
+              echo "### Firmware build failure context"
+              echo
+              echo '```text'
+              tail -n 160 "$RUNNER_TEMP/firmware-build.log"
+              echo '```'
+            fi
+            echo
+            echo "The offline firmware and boot image are verified. M4 remains **BLOCKED** until the physical device enters UEFI and produces attributable evidence."
+          } >> "$GITHUB_STEP_SUMMARY"
